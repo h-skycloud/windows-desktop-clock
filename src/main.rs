@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod displays;
+mod menu;
 mod options;
 mod renderer;
 mod settings;
 mod startup;
+mod theme;
 mod timer_ui;
 mod timers;
 
@@ -28,41 +30,38 @@ use windows_sys::{
             SystemInformation::{GetLocalTime, GetTickCount64},
             Threading::CreateMutexW,
         },
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            HiDpi::*,
+            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            WindowsAndMessaging::*,
+        },
     },
-    core::PCWSTR,
     w,
 };
 
 const MARGIN: i32 = 24;
 const CLOCK_TIMER: usize = 1;
 const TIMER_ALERT: u32 = WM_APP + 1;
-const SECONDS_COMMAND: usize = 1;
-const CLOSE_COMMAND: usize = 2;
-const OPTIONS_COMMAND: usize = 3;
-const TRANSPARENCY_COMMAND: usize = 10;
-const POSITION_COMMAND: usize = 20;
-const TRANSPARENCY_LABELS: [PCWSTR; 5] = [w!("0%"), w!("25%"), w!("50%"), w!("75%"), w!("100%")];
-const POSITION_LABELS: [PCWSTR; 7] = [
-    w!("Top center"),
-    w!("Top left"),
-    w!("Top right"),
-    w!("Bottom center"),
-    w!("Bottom left"),
-    w!("Bottom right"),
-    w!("Last position"),
-];
+pub(crate) const SECONDS_COMMAND: usize = 1;
+pub(crate) const CLOSE_COMMAND: usize = 2;
+pub(crate) const OPTIONS_COMMAND: usize = 3;
+pub(crate) const TRANSPARENCY_COMMAND: usize = 10;
+pub(crate) const POSITION_COMMAND: usize = 20;
 
-struct Clock {
-    settings: Cell<Settings>,
+pub(crate) struct Clock {
+    pub(crate) settings: Cell<Settings>,
     follows_anchor: Cell<bool>,
     options: Cell<HWND>,
-    stopwatch: Cell<timers::Stopwatch>,
-    countdown: Cell<timers::Countdown>,
+    pub(crate) stopwatch: Cell<timers::Stopwatch>,
+    pub(crate) countdown: Cell<timers::Countdown>,
     alarm_history: RefCell<timers::AlarmHistory>,
     alarm_alert: Cell<Option<u16>>,
     countdown_alert: Cell<bool>,
     alert_open: Cell<bool>,
+    hovered_panel: Cell<Option<usize>>,
+    tracking_hover: Cell<bool>,
+    renderer: RefCell<renderer::Renderer>,
 }
 
 fn main() {
@@ -94,6 +93,9 @@ unsafe fn run() {
         alarm_alert: Cell::default(),
         countdown_alert: Cell::default(),
         alert_open: Cell::default(),
+        hovered_panel: Cell::new(None),
+        tracking_hover: Cell::new(false),
+        renderer: RefCell::default(),
     };
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -220,6 +222,32 @@ unsafe extern "system" fn window_proc(
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 return 1;
             }
+            WM_MOUSEMOVE => {
+                if !clock.tracking_hover.replace(true) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+                let pane = panel_at(
+                    i32::from((lparam >> 16) as i16),
+                    settings,
+                    GetDpiForWindow(window),
+                );
+                if pane != clock.hovered_panel.get() {
+                    clock.hovered_panel.set(pane);
+                    refresh(window, clock);
+                }
+            }
+            WM_MOUSELEAVE => {
+                clock.tracking_hover.set(false);
+                if clock.hovered_panel.replace(None).is_some() {
+                    refresh(window, clock);
+                }
+            }
             WM_LBUTTONUP => {
                 if let Some(command) = panel_at(
                     i32::from((lparam >> 16) as i16),
@@ -260,7 +288,7 @@ fn panel_at(y: i32, settings: Settings, dpi: u32) -> Option<usize> {
     ] {
         if style.visible {
             let bottom = top + renderer::panel_stride(dpi);
-            if (top + scale(12, dpi)..bottom).contains(&y) {
+            if (top + renderer::panel_gap(dpi)..bottom).contains(&y) {
                 return Some(command);
             }
             top = bottom;
@@ -324,33 +352,52 @@ fn refresh(window: HWND, clock: &Clock) -> bool {
         digit(now.wSecond % 10),
     ];
     let dpi = unsafe { GetDpiForWindow(window) };
-    renderer::present(
+    let hovered = clock.hovered_panel.get();
+    let watch_state = if stopwatch.running() {
+        renderer::PanelState::Running
+    } else if watched != 0 {
+        renderer::PanelState::Paused
+    } else {
+        renderer::PanelState::Idle
+    };
+    let count_state = if countdown.running() {
+        renderer::PanelState::Running
+    } else if countdown.finished() {
+        renderer::PanelState::Finished
+    } else if remaining < u64::from(settings.timers.duration) * 1000 {
+        renderer::PanelState::Paused
+    } else {
+        renderer::PanelState::Idle
+    };
+
+    clock.renderer.borrow_mut().present(
         window,
         dpi,
         &label[..if settings.seconds { 8 } else { 5 }],
         settings,
         [
             renderer::Panel {
-                title: if stopwatch.running() {
-                    "Stopwatch · pause"
-                } else if watched != 0 {
-                    "Stopwatch · resume"
-                } else {
-                    "Stopwatch · start"
+                title: match watch_state {
+                    renderer::PanelState::Running => "Stopwatch · Running",
+                    renderer::PanelState::Paused => "Stopwatch · Paused",
+                    _ => "Stopwatch · Start",
                 },
                 digits: timers::duration_label(watched / 1000),
                 style: settings.timers.stopwatch,
+                state: watch_state,
+                hovered: hovered == Some(timer_ui::WATCH_TOGGLE),
             },
             renderer::Panel {
-                title: if countdown.running() {
-                    "Countdown · pause"
-                } else if countdown.finished() {
-                    "Countdown · finished"
-                } else {
-                    "Countdown · start / resume"
+                title: match count_state {
+                    renderer::PanelState::Running => "Countdown · Running",
+                    renderer::PanelState::Finished => "Countdown · Finished",
+                    renderer::PanelState::Paused => "Countdown · Paused",
+                    renderer::PanelState::Idle => "Countdown · Start",
                 },
                 digits: timers::duration_label(remaining.div_ceil(1000)),
                 style: settings.timers.countdown,
+                state: count_state,
+                hovered: hovered == Some(timer_ui::COUNT_TOGGLE),
             },
         ],
     ) && timer != 0
@@ -421,7 +468,7 @@ fn startup_origin(settings: Settings, size: SIZE, dpi: u32) -> POINT {
     constrain(POINT { x, y }, size, area)
 }
 
-fn work_area(monitor: HMONITOR) -> RECT {
+pub(crate) fn work_area(monitor: HMONITOR) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -670,70 +717,10 @@ fn apply_menu_command(window: HWND, clock: &Clock, command: usize) {
     refresh(window, clock);
 }
 
-fn checked(selected: bool) -> u32 {
-    if selected { MF_CHECKED } else { MF_UNCHECKED }
-}
-
 fn show_menu(window: HWND, clock: &Clock) {
-    let settings = clock.settings.get();
-    unsafe {
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor) == 0 {
-            return;
-        }
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let transparency = CreatePopupMenu();
-        if !transparency.is_null() {
-            for (index, level) in TRANSPARENCY_LEVELS.into_iter().enumerate() {
-                AppendMenuW(
-                    transparency,
-                    MF_STRING | checked(level == settings.transparency),
-                    TRANSPARENCY_COMMAND + index,
-                    TRANSPARENCY_LABELS[index],
-                );
-            }
-            if AppendMenuW(
-                menu,
-                MF_POPUP,
-                transparency as usize,
-                w!("Background transparency"),
-            ) == 0
-            {
-                DestroyMenu(transparency);
-            }
-        }
-        AppendMenuW(
-            menu,
-            MF_STRING | checked(settings.seconds),
-            SECONDS_COMMAND,
-            w!("Show seconds"),
-        );
-        let positions = CreatePopupMenu();
-        if !positions.is_null() {
-            for (index, position) in Position::ALL.into_iter().enumerate() {
-                AppendMenuW(
-                    positions,
-                    MF_STRING | checked(position == settings.position),
-                    POSITION_COMMAND + index,
-                    POSITION_LABELS[index],
-                );
-            }
-            if AppendMenuW(menu, MF_POPUP, positions as usize, w!("Startup position")) == 0 {
-                DestroyMenu(positions);
-            }
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        timer_ui::append(menu, clock);
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, OPTIONS_COMMAND, w!("Options…"));
-        AppendMenuW(menu, MF_STRING, CLOSE_COMMAND, w!("Close"));
-        SetForegroundWindow(window);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, window, null());
-        PostMessageW(window, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        lower(window, 0);
+    let command = menu::show(window, clock);
+    lower(window, 0);
+    if let Some(command) = command {
+        apply_menu_command(window, clock, command);
     }
 }

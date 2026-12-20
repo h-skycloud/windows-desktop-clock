@@ -23,62 +23,65 @@ impl Options {
     pub(super) fn create_timer_controls(&self, window: HWND) {
         let page = Some(TIMER_PAGE);
         for (id, label, rect) in [
-            (
-                WATCH_FONT,
-                w!("Stopwatch font"),
-                view::rect(232, 216, 181, 32),
-            ),
-            (
-                WATCH_COLOR,
-                w!("Stopwatch color"),
-                view::rect(423, 216, 92, 32),
-            ),
+            // Stopwatch card (x = 242..570)
             (
                 WATCH_SHOW,
                 w!("Show stopwatch panel"),
-                view::rect(232, 257, 283, 32),
+                view::rect(478, 104, 76, 26),
             ),
             (
-                COUNT_FONT,
-                w!("Countdown font"),
-                view::rect(565, 216, 181, 32),
+                WATCH_FONT,
+                w!("Stopwatch font"),
+                view::rect(258, 142, 296, 32),
             ),
             (
-                COUNT_COLOR,
-                w!("Countdown color"),
-                view::rect(756, 216, 93, 32),
-            ),
-            (
-                COUNT_SHOW,
-                w!("Show countdown panel"),
-                view::rect(565, 257, 132, 32),
-            ),
-            (
-                COUNT_DURATION,
-                w!("Set countdown duration"),
-                view::rect(707, 257, 142, 32),
+                WATCH_COLOR,
+                w!("Stopwatch digits color"),
+                view::rect(258, 184, 144, 34),
             ),
             (
                 WATCH_BACKGROUND,
                 w!("Stopwatch background color"),
-                view::rect(232, 298, 134, 32),
+                view::rect(410, 184, 144, 34),
+            ),
+            // Countdown card (x = 584..912)
+            (
+                COUNT_SHOW,
+                w!("Show countdown panel"),
+                view::rect(820, 104, 76, 26),
+            ),
+            (
+                COUNT_FONT,
+                w!("Countdown font"),
+                view::rect(600, 142, 180, 32),
+            ),
+            (
+                COUNT_DURATION,
+                w!("Set countdown duration"),
+                view::rect(788, 142, 108, 32),
+            ),
+            (
+                COUNT_COLOR,
+                w!("Countdown digits color"),
+                view::rect(600, 184, 144, 34),
             ),
             (
                 COUNT_BACKGROUND,
                 w!("Countdown background color"),
-                view::rect(565, 298, 134, 32),
+                view::rect(752, 184, 144, 34),
             ),
-            (ALARM_ADD, w!("Add alarm"), view::rect(479, 450, 84, 32)),
-            (ALARM_EDIT, w!("Edit alarm"), view::rect(573, 450, 76, 32)),
+            // Daily alarms card (x = 242..912, y = 400..538)
+            (ALARM_ADD, w!("Add alarm"), view::rect(520, 448, 86, 34)),
+            (ALARM_EDIT, w!("Edit alarm"), view::rect(614, 448, 82, 34)),
             (
                 ALARM_TOGGLE,
                 w!("Enable or disable alarm"),
-                view::rect(659, 450, 90, 32),
+                view::rect(704, 448, 92, 34),
             ),
             (
                 ALARM_REMOVE,
                 w!("Remove alarm"),
-                view::rect(759, 450, 90, 32),
+                view::rect(804, 448, 92, 34),
             ),
         ] {
             self.add(
@@ -98,9 +101,9 @@ impl Options {
             w!("COMBOBOX"),
             null(),
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-            view::rect(232, 450, 236, 260),
+            view::rect(258, 448, 250, 260),
         );
-        for (id, x) in [(WATCH_TRANSPARENCY, 471), (COUNT_TRANSPARENCY, 804)] {
+        for (id, x) in [(WATCH_TRANSPARENCY, 492), (COUNT_TRANSPARENCY, 834)] {
             self.add(
                 window,
                 id,
@@ -108,7 +111,7 @@ impl Options {
                 w!("EDIT"),
                 null(),
                 (ES_NUMBER | ES_AUTOHSCROLL) as u32,
-                view::rect(x, 298, 45, 32),
+                view::rect(x, 228, 62, 32),
             );
         }
     }
@@ -165,10 +168,12 @@ impl Options {
                 SendMessageW(list, CB_SETITEMDATA, 0, -1);
             }
             SendMessageW(list, CB_SETCURSEL, selected_row, 0);
+            InvalidateRect(list, null(), 0);
             EnableWindow(
                 self.control(ALARM_ADD),
                 settings.alarms.iter().any(Option::is_none) as i32,
             );
+            InvalidateRect(self.control(ALARM_ADD), null(), 0);
         }
         self.sync_alarm_actions();
     }

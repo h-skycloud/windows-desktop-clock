@@ -5,8 +5,9 @@ use timer_page::*;
 use crate::{
     displays::{self, Display, Map},
     renderer, scale,
-    settings::{FaceName, MAX_DIGIT_SIZE, MIN_DIGIT_SIZE, Position, Settings},
+    settings::{Appearance, FaceName, MAX_DIGIT_SIZE, MIN_DIGIT_SIZE, Position, Settings},
     startup,
+    theme::{self, CornerStyle, Theme, colorref},
     timers::TimerSettings,
 };
 use std::{
@@ -21,10 +22,11 @@ use windows_sys::{
             GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         },
         UI::{
-            Controls::{DRAWITEMSTRUCT, Dialogs::*, EM_SETLIMITTEXT},
+            Controls::{DRAWITEMSTRUCT, Dialogs::*, EM_SETLIMITTEXT, WM_MOUSELEAVE},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::KeyboardAndMouse::{
-                EnableWindow, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+                EnableWindow, GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::*,
         },
@@ -33,8 +35,8 @@ use windows_sys::{
     w,
 };
 
-const WIDTH: i32 = 900;
-const HEIGHT: i32 = 585;
+const WIDTH: i32 = 940;
+const HEIGHT: i32 = 620;
 const NAV: usize = 100;
 const STARTUP: usize = 110;
 const SECONDS: usize = 111;
@@ -49,16 +51,27 @@ const SCREEN: usize = 130;
 const DOCK: usize = 131;
 const INSET: usize = 132;
 const ANGLE: usize = 133;
-const ANGLE_45: usize = 134;
+const ANGLE_0: usize = 134;
+const ANGLE_45: usize = 135;
+const ANGLE_90: usize = 136;
+const PRESET_0: usize = 160;
+const PRESET_3: usize = 163;
+const PREVIEW_DARK: usize = 166;
+const PREVIEW_LIGHT: usize = 167;
+const PREVIEW_GRID: usize = 168;
 const APPLY: usize = 1;
 const CANCEL: usize = 2;
+const RESET_DEFAULTS: usize = 3;
+
 const COMBO_PROC: PCWSTR = w!("MasaustuSaati.NativeComboProc");
+const BUTTON_PROC: PCWSTR = w!("MasaustuSaati.NativeButtonProc");
+pub(super) const HOVER_PROP: PCWSTR = w!("MasaustuSaati.ControlHover");
 
 const TABS: [PCWSTR; 4] = [
     w!("General"),
     w!("Appearance"),
     w!("Position"),
-    w!("Timers"),
+    w!("Timers & Alarms"),
 ];
 const DOCKS: [(PCWSTR, u16, u16); 9] = [
     (w!("Top left"), 0, 0),
@@ -72,11 +85,92 @@ const DOCKS: [(PCWSTR, u16, u16); 9] = [
     (w!("Bottom right"), 1000, 1000),
 ];
 
+#[derive(Clone, Copy)]
+pub(super) struct StylePreset {
+    pub name: &'static str,
+    pub ink: u32,
+    pub background: u32,
+    pub transparency: u8,
+    pub sizes: [u16; 3],
+}
+
+pub(super) const PRESETS: [StylePreset; 4] = [
+    StylePreset {
+        name: "Minimal Mint",
+        ink: 0xe5f8e5,
+        background: 0x171e25,
+        transparency: 100,
+        sizes: [56, 56, 38],
+    },
+    StylePreset {
+        name: "Obsidian Glass",
+        ink: 0xe5f8e5,
+        background: 0x141921,
+        transparency: 15,
+        sizes: [44, 44, 32],
+    },
+    StylePreset {
+        name: "Warm Amber",
+        ink: 0xffd29d,
+        background: 0x1d1714,
+        transparency: 15,
+        sizes: [44, 44, 32],
+    },
+    StylePreset {
+        name: "Pure White",
+        ink: 0xf8fafc,
+        background: 0x11151c,
+        transparency: 100,
+        sizes: [52, 52, 36],
+    },
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewBackdrop {
+    Dark,
+    Light,
+    Grid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    None,
+    Map,
+    MainTransparency,
+    WatchTransparency,
+    CountTransparency,
+}
+
 struct Child {
     handle: HWND,
     id: usize,
     page: Option<usize>,
     rect: RECT,
+}
+
+struct ThemeBrushes {
+    edit: HBRUSH,
+    list: HBRUSH,
+}
+
+impl ThemeBrushes {
+    fn new(theme: Theme) -> Self {
+        unsafe {
+            Self {
+                edit: CreateSolidBrush(colorref(theme.surface_subtle)),
+                list: CreateSolidBrush(colorref(theme.surface)),
+            }
+        }
+    }
+}
+
+impl Drop for ThemeBrushes {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.edit);
+            DeleteObject(self.list);
+        }
+    }
 }
 
 struct Options {
@@ -88,11 +182,14 @@ struct Options {
     startup: Cell<Option<bool>>,
     original_startup: Option<bool>,
     density: Cell<u32>,
+    theme: Cell<Theme>,
+    brushes: RefCell<ThemeBrushes>,
+    preview_backdrop: Cell<PreviewBackdrop>,
     fonts: RefCell<view::Fonts>,
     faces: Vec<FaceName>,
     screens: RefCell<Vec<Display>>,
     controls: RefCell<Vec<Child>>,
-    dragging: Cell<bool>,
+    drag: Cell<DragKind>,
 }
 
 pub fn open(clock: HWND, mut draft: Settings) -> HWND {
@@ -102,6 +199,7 @@ pub fn open(clock: HWND, mut draft: Settings) -> HWND {
     }
     let startup = startup::enabled().ok();
     let faces = installed_faces(draft.appearance.font);
+    let theme = Theme::current();
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = w!("MasaustuSaatiOptions");
@@ -144,6 +242,7 @@ pub fn open(clock: HWND, mut draft: Settings) -> HWND {
         if window.is_null() {
             return window;
         }
+        theme::apply_window_chrome(window, theme, CornerStyle::Round);
         let options = Box::new(Options {
             clock,
             draft: Cell::new(draft),
@@ -153,11 +252,14 @@ pub fn open(clock: HWND, mut draft: Settings) -> HWND {
             startup: Cell::new(startup),
             original_startup: startup,
             density: Cell::new(density),
+            theme: Cell::new(theme),
+            brushes: RefCell::new(ThemeBrushes::new(theme)),
+            preview_backdrop: Cell::new(PreviewBackdrop::Dark),
             fonts: RefCell::new(view::Fonts::new(density)),
             faces,
             screens: RefCell::new(screens),
             controls: RefCell::new(Vec::new()),
-            dragging: Cell::new(false),
+            drag: Cell::new(DragKind::None),
         });
         let raw = Box::into_raw(options);
         SetWindowLongPtrW(window, GWLP_USERDATA, raw as isize);
@@ -191,10 +293,25 @@ unsafe extern "system" fn proc(
             return DefWindowProcW(window, message, wparam, lparam);
         };
         match message {
+            WM_ERASEBKGND => return 1,
+            WM_CTLCOLOREDIT => {
+                let dc = wparam as HDC;
+                let t = options.theme.get();
+                SetTextColor(dc, colorref(t.text));
+                SetBkColor(dc, colorref(t.surface_subtle));
+                return options.brushes.borrow().edit as LRESULT;
+            }
+            WM_CTLCOLORLISTBOX => {
+                let dc = wparam as HDC;
+                let t = options.theme.get();
+                SetTextColor(dc, colorref(t.text));
+                SetBkColor(dc, colorref(t.surface));
+                return options.brushes.borrow().list as LRESULT;
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut ps);
-                options.paint(dc, ps.rcPaint);
+                options.paint_buffered(window, dc, ps.rcPaint);
                 EndPaint(window, &ps);
             }
             WM_PRINTCLIENT => {
@@ -209,24 +326,38 @@ unsafe extern "system" fn proc(
             WM_COMMAND if !options.loading.get() => {
                 options.command(window, wparam & 0xffff, (wparam >> 16) as u32);
             }
-            WM_LBUTTONDOWN if options.page.get() == 2 => {
-                if options.map_select(window, point(lparam)) {
-                    options.dragging.set(true);
+            WM_LBUTTONDOWN => {
+                let pt = point(lparam);
+                if let Some(kind) = options.begin_drag(window, pt) {
+                    options.drag.set(kind);
                     SetCapture(window);
                 }
             }
-            WM_MOUSEMOVE if options.dragging.get() => {
-                options.map_select(window, point(lparam));
+            WM_MOUSEMOVE if options.drag.get() != DragKind::None => {
+                options.update_drag(window, options.drag.get(), point(lparam));
             }
-            WM_LBUTTONUP if options.dragging.replace(false) => {
-                options.map_select(window, point(lparam));
+            WM_LBUTTONUP if options.drag.get() != DragKind::None => {
+                let kind = options.drag.replace(DragKind::None);
+                options.update_drag(window, kind, point(lparam));
                 ReleaseCapture();
             }
-            WM_CAPTURECHANGED => options.dragging.set(false),
+            WM_CAPTURECHANGED => options.drag.set(DragKind::None),
             WM_DISPLAYCHANGE => {
                 options.screens.replace(displays::connected());
                 options.sync_screens();
                 InvalidateRect(window, null(), 0);
+            }
+            WM_SETTINGCHANGE => {
+                let next = Theme::current();
+                if next.dark != options.theme.get().dark {
+                    options.theme.set(next);
+                    options.brushes.replace(ThemeBrushes::new(next));
+                    theme::apply_window_chrome(window, next, CornerStyle::Round);
+                    InvalidateRect(window, null(), 1);
+                    for child in options.controls.borrow().iter() {
+                        InvalidateRect(child.handle, null(), 1);
+                    }
+                }
             }
             WM_DPICHANGED => {
                 let offered = &*(lparam as *const RECT);
@@ -279,6 +410,8 @@ impl Options {
         let button_style = BS_OWNERDRAW as u32;
         let edit_style = ES_AUTOHSCROLL as u32;
         let combo_style = CBS_DROPDOWNLIST as u32 | WS_VSCROLL;
+
+        // Sidebar navigation rail
         for (index, label) in TABS.into_iter().enumerate() {
             self.add(
                 window,
@@ -287,9 +420,11 @@ impl Options {
                 button,
                 label,
                 button_style,
-                view::rect(14, 82 + index as i32 * 49, 154, 43),
+                view::rect(14, 84 + index as i32 * 48, 184, 42),
             );
         }
+
+        // Page 0: General
         self.add(
             window,
             STARTUP,
@@ -297,7 +432,7 @@ impl Options {
             button,
             w!("Start with Windows"),
             button_style,
-            view::rect(229, 181, 624, 64),
+            view::rect(254, 102, 646, 66),
         );
         self.add(
             window,
@@ -306,8 +441,43 @@ impl Options {
             button,
             w!("Show seconds"),
             button_style,
-            view::rect(229, 255, 624, 64),
+            view::rect(254, 176, 646, 66),
         );
+
+        // Page 1: Appearance — Presets
+        for (index, preset) in PRESETS.iter().enumerate() {
+            let label = wide(preset.name);
+            self.add(
+                window,
+                PRESET_0 + index,
+                Some(1),
+                button,
+                label.as_ptr(),
+                button_style,
+                view::rect(326 + index as i32 * 144, 106, 138, 34),
+            );
+        }
+        // Page 1: Appearance — Preview backdrop switcher
+        for (index, (id, label)) in [
+            (PREVIEW_DARK, w!("Dark")),
+            (PREVIEW_LIGHT, w!("Light")),
+            (PREVIEW_GRID, w!("Grid")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.add(
+                window,
+                id,
+                Some(1),
+                button,
+                label,
+                button_style,
+                view::rect(752 + index as i32 * 49, 177, 46, 24),
+            );
+        }
+
+        // Page 1: Appearance — Controls
         self.add(
             window,
             FONT,
@@ -315,7 +485,7 @@ impl Options {
             combo,
             null(),
             combo_style,
-            view::rect(232, 213, 272, 240),
+            view::rect(258, 204, 294, 240),
         );
         for (index, id) in [SIZE_H, SIZE_M, SIZE_S].into_iter().enumerate() {
             self.add(
@@ -325,7 +495,7 @@ impl Options {
                 edit,
                 null(),
                 edit_style,
-                view::rect(232 + index as i32 * 93, 288, 78, 32),
+                view::rect(258 + index as i32 * 103, 292, 88, 32),
             );
         }
         self.add(
@@ -335,7 +505,7 @@ impl Options {
             edit,
             null(),
             edit_style,
-            view::rect(232, 356, 78, 32),
+            view::rect(482, 364, 70, 32),
         );
         self.add(
             window,
@@ -344,7 +514,7 @@ impl Options {
             button,
             w!("Digit color"),
             button_style,
-            view::rect(232, 429, 128, 34),
+            view::rect(258, 438, 141, 44),
         );
         self.add(
             window,
@@ -353,8 +523,10 @@ impl Options {
             button,
             w!("Background color"),
             button_style,
-            view::rect(376, 429, 128, 34),
+            view::rect(411, 438, 141, 44),
         );
+
+        // Page 2: Position
         self.add(
             window,
             SCREEN,
@@ -362,7 +534,7 @@ impl Options {
             combo,
             null(),
             combo_style,
-            view::rect(232, 452, 162, 200),
+            view::rect(258, 442, 166, 200),
         );
         self.add(
             window,
@@ -371,7 +543,7 @@ impl Options {
             combo,
             null(),
             combo_style,
-            view::rect(408, 452, 136, 250),
+            view::rect(436, 442, 148, 250),
         );
         self.add(
             window,
@@ -380,7 +552,7 @@ impl Options {
             edit,
             null(),
             edit_style,
-            view::rect(558, 452, 82, 32),
+            view::rect(596, 442, 82, 32),
         );
         self.add(
             window,
@@ -389,16 +561,36 @@ impl Options {
             edit,
             null(),
             edit_style,
-            view::rect(654, 452, 76, 32),
+            view::rect(690, 442, 78, 32),
         );
+        for (index, (id, label)) in [
+            (ANGLE_0, w!("0°")),
+            (ANGLE_45, w!("45°")),
+            (ANGLE_90, w!("90°")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.add(
+                window,
+                id,
+                Some(2),
+                button,
+                label,
+                button_style,
+                view::rect(780 + index as i32 * 40, 442, 36, 32),
+            );
+        }
+
+        // Footer actions
         self.add(
             window,
-            ANGLE_45,
-            Some(2),
+            RESET_DEFAULTS,
+            None,
             button,
-            w!("Apply 45°"),
+            w!("Reset defaults"),
             button_style,
-            view::rect(746, 452, 99, 32),
+            view::rect(242, 572, 136, 34),
         );
         self.add(
             window,
@@ -407,7 +599,7 @@ impl Options {
             button,
             w!("Cancel"),
             button_style,
-            view::rect(648, 540, 94, 34),
+            view::rect(690, 572, 96, 34),
         );
         self.add(
             window,
@@ -416,8 +608,9 @@ impl Options {
             button,
             w!("Save"),
             button_style,
-            view::rect(754, 540, 114, 34),
+            view::rect(796, 572, 116, 34),
         );
+
         self.create_timer_controls(window);
         self.layout_controls();
         unsafe {
@@ -469,11 +662,20 @@ impl Options {
                 null(),
             )
         };
-        if matches!(id, FONT | SCREEN | DOCK | ALARM_LIST) && !handle.is_null() {
-            unsafe {
-                let original = GetWindowLongPtrW(handle, GWLP_WNDPROC);
-                if original != 0 && SetPropW(handle, COMBO_PROC, original as _) != 0 {
-                    SetWindowLongPtrW(handle, GWLP_WNDPROC, combo_proc as *const () as isize);
+        if !handle.is_null() {
+            if matches!(id, FONT | SCREEN | DOCK | ALARM_LIST) {
+                unsafe {
+                    let original = GetWindowLongPtrW(handle, GWLP_WNDPROC);
+                    if original != 0 && SetPropW(handle, COMBO_PROC, original as _) != 0 {
+                        SetWindowLongPtrW(handle, GWLP_WNDPROC, combo_proc as *const () as isize);
+                    }
+                }
+            } else if style & (BS_OWNERDRAW as u32) != 0 {
+                unsafe {
+                    let original = GetWindowLongPtrW(handle, GWLP_WNDPROC);
+                    if original != 0 && SetPropW(handle, BUTTON_PROC, original as _) != 0 {
+                        SetWindowLongPtrW(handle, GWLP_WNDPROC, button_proc as *const () as isize);
+                    }
                 }
             }
         }
@@ -493,7 +695,7 @@ impl Options {
             let mut bounds = view::scaled(child.rect, density);
             if numeric {
                 let padding = if matches!(child.id, WATCH_TRANSPARENCY | COUNT_TRANSPARENCY) {
-                    6
+                    8
                 } else {
                     10
                 };
@@ -521,7 +723,7 @@ impl Options {
                         child.handle,
                         CB_SETITEMHEIGHT,
                         usize::MAX,
-                        scale(25, density) as LPARAM,
+                        scale(26, density) as LPARAM,
                     );
                 }
             }
@@ -548,6 +750,9 @@ impl Options {
             unsafe {
                 SetFocus(self.control(NAV + page));
             }
+        }
+        for nav_id in NAV..=NAV + 3 {
+            unsafe { InvalidateRect(self.control(nav_id), null(), 0) };
         }
         unsafe { InvalidateRect(window, null(), 0) };
     }
@@ -592,6 +797,7 @@ impl Options {
     fn set_combo(&self, id: usize, index: usize) {
         unsafe {
             SendMessageW(self.control(id), CB_SETCURSEL, index, 0);
+            InvalidateRect(self.control(id), null(), 0);
         }
     }
 
@@ -649,14 +855,23 @@ impl Options {
         (min..=max).contains(&value).then_some(value)
     }
 
-    fn number_changed(&self, id: usize) {
+    fn number_changed(&self, window: HWND, id: usize) {
         let Some(value) = self.number(id) else { return };
         let mut settings = self.draft.get();
         match id {
             SIZE_H | SIZE_M | SIZE_S => settings.appearance.sizes[id - SIZE_H] = value as u16,
-            TRANSPARENCY => settings.transparency = value as u8,
-            WATCH_TRANSPARENCY => settings.timers.stopwatch.transparency = value as u8,
-            COUNT_TRANSPARENCY => settings.timers.countdown.transparency = value as u8,
+            TRANSPARENCY => {
+                settings.transparency = value as u8;
+                self.invalidate_logical(window, view::MAIN_SLIDER_AREA);
+            }
+            WATCH_TRANSPARENCY => {
+                settings.timers.stopwatch.transparency = value as u8;
+                self.invalidate_logical(window, view::WATCH_SLIDER);
+            }
+            COUNT_TRANSPARENCY => {
+                settings.timers.countdown.transparency = value as u8;
+                self.invalidate_logical(window, view::COUNT_SLIDER);
+            }
             INSET => {
                 settings.placement.inset = value as u16;
                 settings.position = Position::Custom;
@@ -665,6 +880,106 @@ impl Options {
             _ => return,
         }
         self.draft.set(settings);
+        self.invalidate_presets();
+    }
+
+    fn invalidate_logical(&self, window: HWND, area: RECT) {
+        let bounds = view::scaled(area, self.density.get());
+        unsafe { InvalidateRect(window, &bounds, 0) };
+    }
+
+    fn invalidate_presets(&self) {
+        for id in PRESET_0..=PRESET_3 {
+            unsafe { InvalidateRect(self.control(id), null(), 0) };
+        }
+    }
+
+    fn begin_drag(&self, window: HWND, cursor: POINT) -> Option<DragKind> {
+        let dpi = self.density.get();
+        match self.page.get() {
+            1 if displays::contains(view::scaled(view::MAIN_SLIDER, dpi), cursor) => {
+                self.update_slider(window, DragKind::MainTransparency, cursor.x);
+                Some(DragKind::MainTransparency)
+            }
+            2 if self.map_select(window, cursor) => Some(DragKind::Map),
+            TIMER_PAGE if displays::contains(view::scaled(view::WATCH_SLIDER, dpi), cursor) => {
+                self.update_slider(window, DragKind::WatchTransparency, cursor.x);
+                Some(DragKind::WatchTransparency)
+            }
+            TIMER_PAGE if displays::contains(view::scaled(view::COUNT_SLIDER, dpi), cursor) => {
+                self.update_slider(window, DragKind::CountTransparency, cursor.x);
+                Some(DragKind::CountTransparency)
+            }
+            _ => None,
+        }
+    }
+
+    fn update_drag(&self, window: HWND, kind: DragKind, cursor: POINT) {
+        match kind {
+            DragKind::Map => {
+                self.map_select(window, cursor);
+            }
+            DragKind::MainTransparency
+            | DragKind::WatchTransparency
+            | DragKind::CountTransparency => {
+                self.update_slider(window, kind, cursor.x);
+            }
+            DragKind::None => {}
+        }
+    }
+
+    fn update_slider(&self, window: HWND, kind: DragKind, cursor_x: i32) {
+        let dpi = self.density.get();
+        let track = match kind {
+            DragKind::MainTransparency => view::MAIN_SLIDER,
+            DragKind::WatchTransparency => view::WATCH_SLIDER,
+            DragKind::CountTransparency => view::COUNT_SLIDER,
+            _ => return,
+        };
+        let bounds = view::scaled(track, dpi);
+        let pad = scale(8, dpi);
+        let left = bounds.left + pad;
+        let right = (bounds.right - pad).max(left + 1);
+        let pct = (((cursor_x - left).clamp(0, right - left) * 100 + (right - left) / 2)
+            / (right - left)) as u8;
+
+        let mut draft = self.draft.get();
+        let (edit_id, changed) = match kind {
+            DragKind::MainTransparency => {
+                let c = draft.transparency != pct;
+                draft.transparency = pct;
+                (TRANSPARENCY, c)
+            }
+            DragKind::WatchTransparency => {
+                let c = draft.timers.stopwatch.transparency != pct;
+                draft.timers.stopwatch.transparency = pct;
+                (WATCH_TRANSPARENCY, c)
+            }
+            DragKind::CountTransparency => {
+                let c = draft.timers.countdown.transparency != pct;
+                draft.timers.countdown.transparency = pct;
+                (COUNT_TRANSPARENCY, c)
+            }
+            _ => return,
+        };
+        if !changed {
+            return;
+        }
+        self.draft.set(draft);
+        self.loading.set(true);
+        self.set_number(edit_id, i32::from(pct));
+        self.loading.set(false);
+        match kind {
+            DragKind::MainTransparency => {
+                self.invalidate_logical(window, view::MAIN_SLIDER_AREA);
+                self.invalidate_logical(window, view::PREVIEW_CARD);
+                self.invalidate_presets();
+            }
+            DragKind::WatchTransparency | DragKind::CountTransparency => {
+                self.invalidate_logical(window, view::TIMER_CARDS);
+            }
+            _ => {}
+        }
     }
 
     fn command(&self, window: HWND, id: usize, event: u32) {
@@ -673,8 +988,7 @@ impl Options {
         }
         if numeric_field(id) && matches!(event, EN_SETFOCUS | EN_KILLFOCUS) {
             if let Some(child) = self.controls.borrow().iter().find(|child| child.id == id) {
-                let bounds = view::scaled(child.rect, self.density.get());
-                unsafe { InvalidateRect(window, &bounds, 0) };
+                self.invalidate_logical(window, child.rect);
             }
             return;
         }
@@ -689,10 +1003,48 @@ impl Options {
                 draft.seconds = !draft.seconds;
                 self.draft.set(draft);
             }
+            (PRESET_0..=PRESET_3, BN_CLICKED) => {
+                let preset = PRESETS[id - PRESET_0];
+                draft.appearance = Appearance {
+                    font: FaceName::new("Space Mono"),
+                    ink: preset.ink,
+                    background: preset.background,
+                    sizes: preset.sizes,
+                };
+                draft.transparency = preset.transparency;
+                self.draft.set(draft);
+                self.sync_values();
+                for btn in [
+                    INK,
+                    BACKGROUND,
+                    PRESET_0,
+                    PRESET_0 + 1,
+                    PRESET_0 + 2,
+                    PRESET_3,
+                ] {
+                    unsafe { InvalidateRect(self.control(btn), null(), 0) };
+                }
+                unsafe { InvalidateRect(window, null(), 0) };
+                return;
+            }
+            (PREVIEW_DARK | PREVIEW_LIGHT | PREVIEW_GRID, BN_CLICKED) => {
+                let mode = match id {
+                    PREVIEW_LIGHT => PreviewBackdrop::Light,
+                    PREVIEW_GRID => PreviewBackdrop::Grid,
+                    _ => PreviewBackdrop::Dark,
+                };
+                self.preview_backdrop.set(mode);
+                for btn in [PREVIEW_DARK, PREVIEW_LIGHT, PREVIEW_GRID] {
+                    unsafe { InvalidateRect(self.control(btn), null(), 0) };
+                }
+                self.invalidate_logical(window, view::PREVIEW_CARD);
+                return;
+            }
             (FONT, CBN_SELCHANGE) => {
                 if let Some(&face) = self.faces.get(self.combo_index(FONT)) {
                     draft.appearance.font = face;
                     self.draft.set(draft);
+                    self.invalidate_presets();
                 }
             }
             (SCREEN, CBN_SELCHANGE) => {
@@ -711,8 +1063,10 @@ impl Options {
                 draft.position = Position::Custom;
                 self.draft.set(draft);
             }
-            (id, EN_CHANGE) if numeric_field(id) => self.number_changed(id),
+            (id, EN_CHANGE) if numeric_field(id) => self.number_changed(window, id),
+            (ANGLE_0, BN_CLICKED) => self.set_number(ANGLE, 0),
             (ANGLE_45, BN_CLICKED) => self.set_number(ANGLE, 45),
+            (ANGLE_90, BN_CLICKED) => self.set_number(ANGLE, 90),
             (INK | BACKGROUND, BN_CLICKED) => {
                 let color = if id == INK {
                     &mut draft.appearance.ink
@@ -722,7 +1076,37 @@ impl Options {
                 if let Some(result) = pick_color(window, *color) {
                     *color = result;
                     self.draft.set(draft);
+                    self.invalidate_presets();
                 }
+            }
+            (RESET_DEFAULTS, BN_CLICKED) => {
+                let defaults = Settings::default();
+                let mut reset = self.draft.get();
+                match self.page.get() {
+                    0 => {
+                        reset.seconds = defaults.seconds;
+                    }
+                    1 => {
+                        reset.appearance = defaults.appearance;
+                        reset.transparency = defaults.transparency;
+                    }
+                    2 => {
+                        reset.position = defaults.position;
+                        reset.placement = defaults.placement;
+                    }
+                    _ => {
+                        reset.timers.stopwatch = defaults.timers.stopwatch;
+                        reset.timers.countdown = defaults.timers.countdown;
+                        reset.timers.duration = defaults.timers.duration;
+                    }
+                }
+                self.draft.set(reset);
+                self.sync_values();
+                for child in self.controls.borrow().iter() {
+                    unsafe { InvalidateRect(child.handle, null(), 0) };
+                }
+                unsafe { InvalidateRect(window, null(), 0) };
+                return;
             }
             (APPLY, BN_CLICKED) => {
                 self.save(window);
@@ -741,8 +1125,7 @@ impl Options {
             _ => None,
         };
         if let Some(area) = affected {
-            let bounds = view::scaled(area, self.density.get());
-            unsafe { InvalidateRect(window, &bounds, 0) };
+            self.invalidate_logical(window, area);
         }
         unsafe { InvalidateRect(self.control(id), null(), 0) };
     }
@@ -820,8 +1203,7 @@ impl Options {
         drop(screens);
         self.set_combo(SCREEN, index);
         self.sync_dock();
-        let bounds = view::scaled(view::MAP_CARD, self.density.get());
-        unsafe { InvalidateRect(window, &bounds, 0) };
+        self.invalidate_logical(window, view::MAP_CARD);
         true
     }
 }
@@ -840,6 +1222,50 @@ fn numeric_field(id: usize) -> bool {
     )
 }
 
+unsafe extern "system" fn button_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let original = GetPropW(window, BUTTON_PROC);
+        if original.is_null() {
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        let native: WNDPROC = Some(std::mem::transmute::<
+            *mut std::ffi::c_void,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(original));
+        match message {
+            WM_MOUSEMOVE => {
+                if GetPropW(window, HOVER_PROP).is_null() {
+                    SetPropW(window, HOVER_PROP, 1 as _);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(window, null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                RemovePropW(window, HOVER_PROP);
+                InvalidateRect(window, null(), 0);
+            }
+            WM_NCDESTROY => {
+                RemovePropW(window, HOVER_PROP);
+                SetWindowLongPtrW(window, GWLP_WNDPROC, original as isize);
+                RemovePropW(window, BUTTON_PROC);
+            }
+            _ => {}
+        }
+        CallWindowProcW(native, window, message, wparam, lparam)
+    }
+}
+
 unsafe extern "system" fn combo_proc(
     window: HWND,
     message: u32,
@@ -855,27 +1281,48 @@ unsafe extern "system" fn combo_proc(
             *mut std::ffi::c_void,
             unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
         >(original));
-        if matches!(message, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND) {
-            let parent = GetParent(window);
-            if let Some(options) =
-                (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Options).as_ref()
-            {
-                match message {
-                    WM_ERASEBKGND => return 1,
-                    WM_PRINTCLIENT => options.paint_combo(window, wparam as HDC),
-                    _ => {
-                        let mut paint = PAINTSTRUCT::default();
-                        let dc = BeginPaint(window, &mut paint);
-                        options.paint_combo(window, dc);
-                        EndPaint(window, &paint);
-                    }
+        match message {
+            WM_MOUSEMOVE => {
+                if GetPropW(window, HOVER_PROP).is_null() {
+                    SetPropW(window, HOVER_PROP, 1 as _);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(window, null(), 0);
                 }
-                return 0;
             }
-        }
-        if message == WM_NCDESTROY {
-            SetWindowLongPtrW(window, GWLP_WNDPROC, original as isize);
-            RemovePropW(window, COMBO_PROC);
+            WM_MOUSELEAVE => {
+                RemovePropW(window, HOVER_PROP);
+                InvalidateRect(window, null(), 0);
+            }
+            WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND => {
+                let parent = GetParent(window);
+                if let Some(options) =
+                    (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Options).as_ref()
+                {
+                    match message {
+                        WM_ERASEBKGND => return 1,
+                        WM_PRINTCLIENT => options.paint_combo(window, wparam as HDC),
+                        _ => {
+                            let mut paint = PAINTSTRUCT::default();
+                            let dc = BeginPaint(window, &mut paint);
+                            options.paint_combo(window, dc);
+                            EndPaint(window, &paint);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            WM_NCDESTROY => {
+                RemovePropW(window, HOVER_PROP);
+                SetWindowLongPtrW(window, GWLP_WNDPROC, original as isize);
+                RemovePropW(window, COMBO_PROC);
+            }
+            _ => {}
         }
         let result = CallWindowProcW(native, window, message, wparam, lparam);
         if matches!(
@@ -936,7 +1383,7 @@ pub(crate) fn pick_color(window: HWND, current: u32) -> Option<u32> {
     let mut dialog = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: window,
-        rgbResult: view::colorref(current),
+        rgbResult: colorref(current),
         lpCustColors: swatches.as_mut_ptr(),
         Flags: CC_FULLOPEN | CC_RGBINIT,
         ..Default::default()
@@ -954,7 +1401,7 @@ pub(crate) fn pick_color(window: HWND, current: u32) -> Option<u32> {
                 choose(&mut dialog) != 0
             });
         FreeLibrary(library);
-        result.then(|| view::colorref(dialog.rgbResult))
+        result.then(|| colorref(dialog.rgbResult))
     }
 }
 

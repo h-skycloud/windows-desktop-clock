@@ -1,23 +1,15 @@
 use super::*;
+use crate::theme::{self, Theme, colorref};
 use windows_sys::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 
-const PAPER: u32 = 0xffffff;
-const PAGE: u32 = 0xf5f4f2;
-const SIDEBAR: u32 = 0xfbfaf8;
-const SUBTLE: u32 = 0xf4f1ee;
-const BORDER: u32 = 0xe7e3de;
-const FIELD_BORDER: u32 = 0xd7d2cb;
-const TEXT: u32 = 0x272522;
-const MUTED: u32 = 0x655f58;
-const ACCENT: u32 = 0xf35b28;
-const ACCENT_INK: u32 = 0xa73614;
-const ACCENT_PAPER: u32 = 0xffeee5;
-const ACCENT_BUTTON: u32 = 0xbb421d;
-
-pub const PREVIEW_CARD: RECT = rect(547, 169, 321, 347);
-pub const MAP_CARD: RECT = rect(214, 169, 654, 235);
-pub const MAP_VIEW: RECT = rect(241, 218, 600, 163);
-pub const TIMER_CARDS: RECT = rect(214, 169, 654, 233);
+pub const PREVIEW_CARD: RECT = rect(582, 166, 330, 372);
+pub const MAIN_SLIDER: RECT = rect(258, 366, 214, 28);
+pub const MAIN_SLIDER_AREA: RECT = rect(254, 336, 304, 66);
+pub const MAP_CARD: RECT = rect(242, 92, 670, 298);
+pub const MAP_VIEW: RECT = rect(274, 154, 606, 206);
+pub const TIMER_CARDS: RECT = rect(242, 92, 670, 294);
+pub const WATCH_SLIDER: RECT = rect(350, 230, 134, 28);
+pub const COUNT_SLIDER: RECT = rect(692, 230, 134, 28);
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -27,9 +19,15 @@ enum Icon {
     Clock = 0xe917,
     Power = 0xe7e8,
     Eye = 0xe890,
-    Rotate = 0xe7ad,
     Check = 0xe73e,
     Down = 0xe70d,
+    Stopwatch = 0xe916,
+    Timer = 0xe823,
+    Alarm = 0xea8f,
+    Add = 0xe710,
+    Refresh = 0xe72c,
+    Touch = 0xe815,
+    Info = 0xe946,
 }
 
 pub struct Fonts {
@@ -37,27 +35,38 @@ pub struct Fonts {
     label: HFONT,
     heading: HFONT,
     small: HFONT,
+    small_bold: HFONT,
     icon: HFONT,
+    icon_small: HFONT,
 }
 
 impl Fonts {
     pub fn new(dpi: u32) -> Self {
+        let icon_face = theme::icon_font_face();
         Self {
-            body: font(w!("Segoe UI"), 15, FW_NORMAL, dpi),
-            label: font(w!("Segoe UI"), 15, FW_SEMIBOLD, dpi),
-            heading: font(w!("Segoe UI"), 32, FW_SEMIBOLD, dpi),
-            small: font(w!("Segoe UI"), 13, FW_NORMAL, dpi),
-            icon: font(w!("Segoe Fluent Icons"), 16, FW_NORMAL, dpi),
+            body: font(w!("Segoe UI"), 14, FW_NORMAL, dpi),
+            label: font(w!("Segoe UI"), 14, FW_SEMIBOLD, dpi),
+            heading: font(w!("Segoe UI"), 26, FW_SEMIBOLD, dpi),
+            small: font(w!("Segoe UI"), 12, FW_NORMAL, dpi),
+            small_bold: font(w!("Segoe UI"), 12, FW_SEMIBOLD, dpi),
+            icon: font(icon_face, 15, FW_NORMAL, dpi),
+            icon_small: font(icon_face, 12, FW_NORMAL, dpi),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for font in [self.body, self.label, self.heading, self.small, self.icon] {
-            unsafe {
-                DeleteObject(font);
-            }
+        for font in [
+            self.body,
+            self.label,
+            self.heading,
+            self.small,
+            self.small_bold,
+            self.icon,
+            self.icon_small,
+        ] {
+            unsafe { DeleteObject(font) };
         }
     }
 }
@@ -83,8 +92,45 @@ fn font(face: PCWSTR, size: i32, weight: u32, dpi: u32) -> HFONT {
     }
 }
 
+fn is_hovered(hwnd: HWND) -> bool {
+    unsafe { !GetPropW(hwnd, HOVER_PROP).is_null() }
+}
+
 impl Options {
+    pub(super) fn paint_buffered(&self, window: HWND, target_dc: HDC, damage: RECT) {
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window, &mut client) };
+        let w = (client.right - client.left).max(1);
+        let h = (client.bottom - client.top).max(1);
+        unsafe {
+            let mem_dc = CreateCompatibleDC(target_dc);
+            if mem_dc.is_null() {
+                self.paint(target_dc, damage);
+                return;
+            }
+            let bmp = CreateCompatibleBitmap(target_dc, w, h);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                self.paint(target_dc, damage);
+                return;
+            }
+            let old = SelectObject(mem_dc, bmp);
+            self.paint(mem_dc, damage);
+            let dx = damage.left.max(0);
+            let dy = damage.top.max(0);
+            let dw = (damage.right.min(w) - dx).max(0);
+            let dh = (damage.bottom.min(h) - dy).max(0);
+            if dw > 0 && dh > 0 {
+                BitBlt(target_dc, dx, dy, dw, dh, mem_dc, dx, dy, SRCCOPY);
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+        }
+    }
+
     pub(super) fn paint_combo(&self, combo: HWND, dc: HDC) {
+        let t = self.theme.get();
         let d = |value| scale(value, self.density.get());
         let mut bounds = RECT::default();
         let mut label = Vec::new();
@@ -106,193 +152,392 @@ impl Options {
             }
             GetFocus() == combo || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0
         };
-        fill(dc, bounds, PAPER);
-        let border = if focused { ACCENT_BUTTON } else { FIELD_BORDER };
-        rounded(dc, bounds, d(10), PAPER, border);
+        let hovered = is_hovered(combo);
+        let bg = if hovered && !focused {
+            t.surface_hover
+        } else {
+            t.surface_subtle
+        };
+        let border = if focused {
+            t.accent
+        } else if hovered {
+            t.border_strong
+        } else {
+            t.border
+        };
+        fill(dc, bounds, t.surface);
+        rounded(dc, bounds, d(9), bg, border);
         let fonts = self.fonts.borrow();
-        let arrow = left_cell(bounds, bounds.right - d(28), d(23));
+        let arrow = left_cell(bounds, bounds.right - d(28), d(22));
         glyph(
             dc,
-            fonts.icon,
+            fonts.icon_small,
             Icon::Down,
             arrow,
-            if focused { ACCENT_INK } else { MUTED },
+            if focused {
+                t.accent_ink
+            } else {
+                t.text_secondary
+            },
         );
         let label_bounds = RECT {
-            left: d(10),
-            right: bounds.right - d(33),
+            left: d(11),
+            right: bounds.right - d(32),
             ..bounds
         };
-        text_units(dc, fonts.body, &label, label_bounds, TEXT, DT_LEFT);
+        text_units(dc, fonts.body, &label, label_bounds, t.text, DT_LEFT);
     }
 
     pub(super) fn paint(&self, dc: HDC, damage: RECT) {
         let dpi = self.density.get();
+        let t = self.theme.get();
         let fonts = self.fonts.borrow();
         let canvas = Canvas {
             dc,
             dpi,
             fonts: &fonts,
+            theme: t,
         };
-        fill(dc, damage, PAGE);
-        canvas.fill(rect(0, 0, WIDTH, 56), PAPER);
-        canvas.fill(rect(0, 56, 183, 472), SIDEBAR);
-        canvas.fill(rect(0, 528, WIDTH, 57), PAPER);
-        canvas.fill(rect(0, 56, WIDTH, 1), BORDER);
-        canvas.fill(rect(182, 57, 1, 471), BORDER);
-        canvas.fill(rect(0, 528, WIDTH, 1), BORDER);
-        canvas.round(rect(21, 13, 30, 30), 10, ACCENT_BUTTON, ACCENT_BUTTON);
-        canvas.icon(Icon::Clock, rect(21, 13, 30, 30), PAPER);
-        canvas.label("Desktop Clock", rect(63, 14, 220, 28), TEXT);
 
+        // Base canvas & chrome
+        fill(dc, damage, t.window_bg);
+        canvas.fill(rect(0, 0, 212, HEIGHT), t.sidebar_bg);
+        canvas.fill(rect(212, 0, 1, HEIGHT), t.border);
+        canvas.fill(rect(213, 558, WIDTH - 213, HEIGHT - 558), t.surface);
+        canvas.fill(rect(213, 558, WIDTH - 213, 1), t.border);
+
+        // Sidebar brand header
+        canvas.round(rect(18, 19, 34, 34), 10, t.accent_soft, t.accent_soft);
+        canvas.icon(Icon::Clock, rect(18, 19, 34, 34), t.accent_ink);
+        canvas.label("Desktop Clock", rect(62, 18, 138, 20), t.text);
+        canvas.small(
+            concat!("v", env!("CARGO_PKG_VERSION"), " · Native Win32"),
+            rect(62, 37, 138, 16),
+            t.text_secondary,
+        );
+        canvas.fill(rect(16, 69, 180, 1), t.border);
+
+        // Sidebar bottom low-power card
+        canvas.round(rect(14, 526, 184, 76), 11, t.surface_subtle, t.border);
+        circle(
+            dc,
+            scale(28, dpi),
+            scale(545, dpi),
+            scale(3, dpi).max(2),
+            t.accent,
+        );
+        canvas.small_bold("Low-Power Engine", rect(38, 536, 148, 18), t.text);
+        canvas.small(
+            "Coalesced timer · Cached GDI",
+            rect(24, 558, 164, 16),
+            t.text_secondary,
+        );
+        canvas.small(
+            "Right-click digits for menu",
+            rect(24, 576, 164, 16),
+            t.text_secondary,
+        );
+
+        // Page title header
         let (heading, description) = match self.page.get() {
-            0 => ("General", "Windows startup and time display."),
+            0 => ("General", "Windows startup behavior and time precision."),
             1 => (
                 "Appearance",
-                "Preview the clock’s type, colors, and transparency.",
+                "Customize typography, colors, presets, and transparency with live preview.",
             ),
-            2 => ("Position", "Drag the clock or dock it to a screen edge."),
+            2 => (
+                "Position",
+                "Arrange placement across monitors, edge inset, and rotation angle.",
+            ),
             _ => (
                 "Timers & Alarms",
-                "Style the timer panels and manage daily alarms.",
+                "Style stopwatch and countdown panels and schedule daily alarms.",
             ),
         };
         canvas.text(
             heading,
-            rect(214, 77, 654, 38),
-            TEXT,
+            rect(242, 20, 668, 34),
+            t.text,
             fonts.heading,
             DT_LEFT,
         );
-        canvas.body(description, rect(215, 121, 653, 27), MUTED);
+        canvas.small(description, rect(243, 56, 668, 20), t.text_secondary);
+
         match self.page.get() {
-            0 => {
-                canvas.card(rect(214, 169, 654, 162));
-                canvas.fill(rect(232, 249, 618, 1), BORDER);
-            }
+            0 => self.paint_general(&canvas),
             1 => self.paint_style(&canvas, damage),
             2 => self.paint_placement(&canvas),
             _ => self.paint_timers(&canvas, damage),
         }
+
+        // Draw styled frames around active numeric EDIT controls
         let focused = unsafe { GetFocus() };
         for child in self.controls.borrow().iter() {
             if child.page == Some(self.page.get()) && numeric_field(child.id) {
                 let stroke = if child.handle == focused {
-                    ACCENT_BUTTON
+                    t.accent
                 } else {
-                    FIELD_BORDER
+                    t.border_strong
                 };
-                canvas.round(child.rect, 10, PAPER, stroke);
+                canvas.round(child.rect, 9, t.surface_subtle, stroke);
             }
         }
     }
 
-    fn paint_timers(&self, canvas: &Canvas<'_>, damage: RECT) {
-        let settings = self.draft.get();
-        for (x, title, style, seconds) in [
-            (214, "Stopwatch", settings.timers.stopwatch, 83),
+    fn paint_general(&self, canvas: &Canvas<'_>) {
+        let t = canvas.theme;
+        canvas.card(rect(242, 92, 670, 160));
+        canvas.fill(rect(260, 172, 634, 1), t.border);
+
+        // Quick Controls & Tips card
+        canvas.card(rect(242, 268, 670, 178));
+        canvas.icon(Icon::Info, rect(258, 282, 18, 22), t.accent_ink);
+        canvas.label("Quick controls", rect(284, 282, 300, 22), t.text);
+        for (idx, (icon, title, detail)) in [
             (
-                547,
-                "Countdown",
-                settings.timers.countdown,
-                u64::from(settings.timers.duration),
+                Icon::Display,
+                "Drag directly on desktop",
+                "Grab the clock anywhere to move it across monitors, or dock precisely in Position.",
             ),
-        ] {
-            canvas.card(rect(x, 169, 321, 233));
-            canvas.icon(Icon::Clock, rect(x + 18, 180, 19, 27), ACCENT_INK);
-            canvas.label(title, rect(x + 46, 180, 252, 27), TEXT);
-            canvas.small("Transparency %", rect(x + 160, 298, 96, 32), MUTED);
-            let viewport = rect(x + 20, 340, 281, 49);
-            let preview = scaled(viewport, canvas.dpi);
-            if intersects(preview, damage) {
-                canvas.checker(viewport);
-                renderer::preview_panel(
-                    canvas.dc,
-                    preview,
-                    canvas.dpi,
-                    settings,
-                    renderer::Panel {
-                        title,
-                        digits: crate::timers::duration_label(seconds),
-                        style,
-                    },
-                );
-            }
+            (
+                Icon::Touch,
+                "100% transparent mode",
+                "When the card background is fully transparent, right-click any digit to open the Fluent menu.",
+            ),
+            (
+                Icon::Stopwatch,
+                "One-click timers",
+                "Click the Stopwatch or Countdown panel beneath the clock to start, pause, or resume.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 314 + idx as i32 * 40;
+            canvas.round(rect(258, y + 3, 28, 28), 8, t.accent_soft, t.accent_soft);
+            canvas.icon_small(icon, rect(258, y + 3, 28, 28), t.accent_ink);
+            canvas.small_bold(title, rect(296, y + 1, 590, 16), t.text);
+            canvas.small(detail, rect(296, y + 17, 594, 16), t.text_secondary);
         }
-        canvas.card(rect(214, 413, 654, 105));
-        canvas.icon(Icon::Clock, rect(232, 419, 19, 25), ACCENT_INK);
-        canvas.label("Daily alarms", rect(258, 419, 590, 25), TEXT);
-        canvas.small(
-            "Alarms use local time while the clock is running and Windows is awake.",
-            rect(232, 485, 610, 24),
-            MUTED,
-        );
+
+        // Architecture & Footprint strip
+        canvas.card(rect(242, 462, 670, 74));
+        for (idx, (metric, sub)) in [
+            ("Pure Win32 + Rust", "No WebView2 or Electron runtime"),
+            ("Coalesced Timer", "Sleeps between ticks (~0% idle CPU)"),
+            ("Local Settings", "%LOCALAPPDATA%\\MasaustuSaati"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 258 + idx as i32 * 218;
+            if idx > 0 {
+                canvas.fill(rect(x - 10, 478, 1, 42), t.border);
+            }
+            canvas.label(metric, rect(x, 478, 200, 20), t.accent_ink);
+            canvas.small(sub, rect(x, 500, 204, 18), t.text_secondary);
+        }
     }
 
     fn paint_style(&self, canvas: &Canvas<'_>, damage: RECT) {
-        canvas.card(rect(214, 169, 311, 347));
-        canvas.label("Font", rect(232, 179, 270, 27), TEXT);
-        canvas.label("Digit sizes", rect(232, 245, 270, 22), TEXT);
-        for (index, label) in ["Hours", "Minutes", "Seconds"].into_iter().enumerate() {
-            canvas.small(label, rect(232 + index as i32 * 93, 267, 82, 20), MUTED);
-        }
-        canvas.label("Background transparency", rect(232, 323, 270, 24), TEXT);
-        canvas.small("% · 0–100", rect(320, 356, 180, 32), MUTED);
-        canvas.label("Colors", rect(232, 393, 270, 24), TEXT);
-        canvas.small(
-            "Sizes range from 14 to 96 pixels.",
-            rect(232, 473, 270, 27),
-            MUTED,
-        );
+        let t = canvas.theme;
+        let draft = self.draft.get();
 
-        canvas.card(PREVIEW_CARD);
-        canvas.icon(Icon::Eye, rect(565, 179, 19, 27), ACCENT_INK);
-        canvas.label("Live preview", rect(593, 179, 255, 27), TEXT);
-        let viewport = rect(565, 215, 285, 247);
-        if intersects(scaled(viewport, canvas.dpi), damage) {
-            canvas.checker(viewport);
-            renderer::preview(
-                canvas.dc,
-                scaled(rect(580, 224, 255, 230), canvas.dpi),
-                canvas.dpi,
-                self.draft.get(),
+        // Top presets card
+        canvas.card(rect(242, 92, 670, 62));
+        canvas.small_bold("Presets", rect(258, 114, 62, 18), t.text_secondary);
+
+        // Left controls card
+        canvas.card(rect(242, 166, 326, 372));
+        canvas.small_bold("Font", rect(258, 180, 294, 18), t.text);
+        canvas.small_bold("Digit sizes (px)", rect(258, 248, 294, 18), t.text);
+        for (index, label) in ["Hours", "Minutes", "Seconds"].into_iter().enumerate() {
+            canvas.small(
+                label,
+                rect(258 + index as i32 * 103, 270, 88, 18),
+                t.text_secondary,
             );
         }
-        let style = self.draft.get().appearance;
-        canvas.color_key(565, "Digits", style.ink);
-        canvas.color_key(712, "Background", style.background);
+        canvas.small_bold("Background transparency", rect(258, 338, 200, 18), t.text);
+        canvas.text(
+            &format!("{}%", draft.transparency),
+            rect(482, 338, 70, 18),
+            t.accent_ink,
+            canvas.fonts.small_bold,
+            DT_RIGHT,
+        );
+        canvas.slider(MAIN_SLIDER, draft.transparency);
+        canvas.small_bold("Colors", rect(258, 412, 294, 18), t.text);
+        canvas.small(
+            "Sizes accept 14–96 px. At 100%, only digits render.",
+            rect(258, 498, 296, 22),
+            t.text_secondary,
+        );
+
+        // Right Live Preview card
+        canvas.card(PREVIEW_CARD);
+        canvas.icon(Icon::Eye, rect(598, 178, 18, 22), t.accent_ink);
+        canvas.label("Live preview", rect(622, 178, 124, 22), t.text);
+
+        let viewport = rect(598, 214, 298, 254);
+        if intersects(scaled(viewport, canvas.dpi), damage) {
+            canvas.preview_backdrop(viewport, self.preview_backdrop.get());
+            renderer::preview(
+                canvas.dc,
+                scaled(rect(612, 226, 270, 230), canvas.dpi),
+                canvas.dpi,
+                draft,
+            );
+        }
+
+        // Preview footer summary pills
+        let style = draft.appearance;
+        canvas.round(rect(598, 480, 144, 42), 9, t.surface_subtle, t.border);
+        canvas.round(rect(608, 495, 12, 12), 12, style.ink, t.border_strong);
+        canvas.small_bold("Digits", rect(628, 484, 108, 16), t.text);
+        canvas.small(
+            &format!("#{:06X}", style.ink),
+            rect(628, 500, 108, 16),
+            t.text_secondary,
+        );
+
+        canvas.round(rect(752, 480, 144, 42), 9, t.surface_subtle, t.border);
+        canvas.round(
+            rect(762, 495, 12, 12),
+            12,
+            style.background,
+            t.border_strong,
+        );
+        canvas.small_bold(
+            if draft.transparency == 100 {
+                "Transparent"
+            } else {
+                "Card fill"
+            },
+            rect(782, 484, 108, 16),
+            t.text,
+        );
+        canvas.small(
+            if draft.transparency == 100 {
+                "Digits only".to_string()
+            } else {
+                format!("#{:06X} · {}%", style.background, 100 - draft.transparency)
+            }
+            .as_str(),
+            rect(782, 500, 108, 16),
+            t.text_secondary,
+        );
     }
 
     fn paint_placement(&self, canvas: &Canvas<'_>) {
+        let t = canvas.theme;
         canvas.card(MAP_CARD);
-        canvas.icon(Icon::Display, rect(232, 179, 18, 29), ACCENT_INK);
-        canvas.label("Display layout", rect(258, 179, 583, 29), TEXT);
-        canvas.round(rect(231, 209, 620, 177), 12, 0xf0eeea, BORDER);
+        canvas.icon(Icon::Display, rect(258, 106, 18, 22), t.accent_ink);
+        canvas.label("Display layout", rect(282, 106, 260, 22), t.text);
+        canvas.text(
+            "Drag the marker to position the clock",
+            rect(620, 108, 276, 20),
+            t.text_secondary,
+            canvas.fonts.small,
+            DT_RIGHT,
+        );
+
+        let well_bg = if t.dark { 0x0d1016 } else { 0xe9eef4 };
+        canvas.round(rect(258, 140, 638, 234), 12, well_bg, t.border);
+
         let screens = self.screens.borrow();
         let settings = self.draft.get();
         let placement = settings.placement;
         let selected = displays::selected(&screens, placement.monitor);
         if let Some(map) = Map::new(&screens, scaled(MAP_VIEW, canvas.dpi)) {
             for screen in &*screens {
-                let bounds = inset(map.project(screen.area), scale(2, canvas.dpi));
+                let bounds = inset(map.project(screen.area), scale(3, canvas.dpi));
                 let active = selected.is_some_and(|active| active.id == screen.id);
+                let fill_col = if active {
+                    if t.dark { 0x182622 } else { t.accent_soft }
+                } else {
+                    t.surface
+                };
+                let stroke_col = if active { t.accent } else { t.border_strong };
                 rounded(
                     canvas.dc,
                     bounds,
                     scale(10, canvas.dpi),
-                    if active { ACCENT_PAPER } else { PAPER },
-                    if active { ACCENT_BUTTON } else { FIELD_BORDER },
+                    fill_col,
+                    stroke_col,
                 );
+
+                // Subtle taskbar strip showing work-area boundary
+                let work = inset(map.project(screen.work), scale(3, canvas.dpi));
+                if work.bottom < bounds.bottom {
+                    let bar_h = (bounds.bottom - work.bottom).max(scale(4, canvas.dpi));
+                    fill(
+                        canvas.dc,
+                        RECT {
+                            left: bounds.left + scale(4, canvas.dpi),
+                            top: bounds.bottom - bar_h,
+                            right: bounds.right - scale(4, canvas.dpi),
+                            bottom: bounds.bottom - 1,
+                        },
+                        if active { t.accent_soft } else { t.border },
+                    );
+                }
+
+                // Subtle center guide crosshair on active display
+                if active {
+                    let cx = (bounds.left + bounds.right) / 2;
+                    let cy = (bounds.top + bounds.bottom) / 2;
+                    let guide = theme::blend(fill_col, t.accent, 52);
+                    segment(
+                        canvas.dc,
+                        (cx, bounds.top + scale(8, canvas.dpi)),
+                        (cx, bounds.bottom - scale(8, canvas.dpi)),
+                        guide,
+                    );
+                    segment(
+                        canvas.dc,
+                        (bounds.left + scale(8, canvas.dpi), cy),
+                        (bounds.right - scale(8, canvas.dpi), cy),
+                        guide,
+                    );
+                }
+
                 let mut label = screen_name(screen);
                 if screen.main {
                     label.push_str(" · Primary");
                 }
+                let res = format!(
+                    "{}×{}",
+                    screen.area.right - screen.area.left,
+                    screen.area.bottom - screen.area.top
+                );
+                let mid = (bounds.top + bounds.bottom) / 2;
                 text(
                     canvas.dc,
-                    canvas.fonts.label,
+                    canvas.fonts.small_bold,
                     &label,
-                    bounds,
-                    if active { ACCENT_INK } else { MUTED },
+                    RECT {
+                        top: mid - scale(14, canvas.dpi),
+                        bottom: mid + scale(2, canvas.dpi),
+                        ..bounds
+                    },
+                    if active {
+                        t.accent_ink
+                    } else {
+                        t.text_secondary
+                    },
+                    DT_CENTER,
+                );
+                text(
+                    canvas.dc,
+                    canvas.fonts.small,
+                    &res,
+                    RECT {
+                        top: mid + scale(2, canvas.dpi),
+                        bottom: mid + scale(18, canvas.dpi),
+                        ..bounds
+                    },
+                    t.text_secondary,
                     DT_CENTER,
                 );
             }
@@ -300,16 +545,16 @@ impl Options {
                 let size = renderer::stack_size(settings, 96);
                 let origin = displays::place(screen.work, size, placement, 96);
                 let bounds = map.project(rect(origin.x, origin.y, size.cx, size.cy));
-                let display = inset(map.project(screen.area), scale(2, canvas.dpi));
-                let width = (bounds.right - bounds.left).max(scale(15, canvas.dpi));
-                let height = (bounds.bottom - bounds.top).max(scale(7, canvas.dpi));
+                let display = inset(map.project(screen.area), scale(3, canvas.dpi));
+                let width = (bounds.right - bounds.left).max(scale(22, canvas.dpi));
+                let height = (bounds.bottom - bounds.top).max(scale(10, canvas.dpi));
                 let bounds = fit_marker(bounds, display, width, height);
                 rounded(
                     canvas.dc,
                     bounds,
                     scale(6, canvas.dpi),
-                    ACCENT_BUTTON,
-                    ACCENT_INK,
+                    t.accent,
+                    t.accent_hover,
                 );
                 let x = (bounds.left + bounds.right) / 2;
                 let y = (bounds.top + bounds.bottom) / 2;
@@ -317,32 +562,121 @@ impl Options {
                 let length = f64::from(
                     (bounds.right - bounds.left)
                         .min(bounds.bottom - bounds.top)
-                        .max(7),
-                ) / 3.0;
+                        .max(8),
+                ) / 2.8;
                 let dx = (cos * length).round() as i32;
                 let dy = (sin * length).round() as i32;
-                segment(canvas.dc, (x - dx, y - dy), (x + dx, y + dy), PAPER);
+                segment(canvas.dc, (x - dx, y - dy), (x + dx, y + dy), t.accent_text);
             }
         } else {
             canvas.body(
-                "Windows did not report any displays.",
-                rect(246, 243, 580, 45),
-                MUTED,
+                "Windows did not report any connected displays.",
+                rect(274, 240, 590, 32),
+                t.text_secondary,
             );
         }
-        canvas.card(rect(214, 414, 654, 106));
+
+        // Bottom placement controls card
+        canvas.card(rect(242, 404, 670, 134));
         for (x, width, title) in [
-            (232, 162, "Display"),
-            (408, 136, "Alignment"),
-            (558, 82, "Inset · px"),
-            (654, 76, "Angle · °"),
+            (258, 166, "Display"),
+            (436, 148, "Alignment"),
+            (596, 82, "Inset (px)"),
+            (690, 78, "Angle (°)"),
+            (780, 116, "Quick angle"),
         ] {
-            canvas.small(title, rect(x, 421, width, 26), TEXT);
+            canvas.small_bold(title, rect(x, 418, width, 18), t.text);
         }
         canvas.small(
-            "Set the inset to 0 px to dock flush with the edge.",
-            rect(232, 487, 610, 25),
-            MUTED,
+            "Set inset to 0 px to dock flush with the screen edge. Positive angles rotate clockwise.",
+            rect(258, 494, 638, 22),
+            t.text_secondary,
+        );
+    }
+
+    fn paint_timers(&self, canvas: &Canvas<'_>, damage: RECT) {
+        let t = canvas.theme;
+        let settings = self.draft.get();
+        for (x, icon, title, style, seconds, slider_rect, state) in [
+            (
+                242,
+                Icon::Stopwatch,
+                "Stopwatch",
+                settings.timers.stopwatch,
+                83u64,
+                WATCH_SLIDER,
+                renderer::PanelState::Running,
+            ),
+            (
+                584,
+                Icon::Timer,
+                "Countdown",
+                settings.timers.countdown,
+                u64::from(settings.timers.duration),
+                COUNT_SLIDER,
+                renderer::PanelState::Paused,
+            ),
+        ] {
+            canvas.card(rect(x, 92, 328, 294));
+            canvas.icon(icon, rect(x + 16, 106, 18, 22), t.accent_ink);
+            canvas.label(title, rect(x + 42, 106, 180, 22), t.text);
+            canvas.small("Transparency", rect(x + 16, 234, 86, 20), t.text_secondary);
+            canvas.slider(slider_rect, style.transparency);
+
+            let viewport = rect(x + 16, 274, 296, 96);
+            let preview = scaled(viewport, canvas.dpi);
+            if intersects(preview, damage) {
+                canvas.preview_backdrop(viewport, PreviewBackdrop::Dark);
+                renderer::preview_panel(
+                    canvas.dc,
+                    scaled(rect(x + 28, 284, 272, 76), canvas.dpi),
+                    canvas.dpi,
+                    settings,
+                    renderer::Panel {
+                        title: if state == renderer::PanelState::Running {
+                            "Stopwatch · Running"
+                        } else {
+                            "Countdown · Ready"
+                        },
+                        digits: crate::timers::duration_label(seconds),
+                        style,
+                        state,
+                        hovered: false,
+                    },
+                );
+            }
+        }
+
+        // Daily alarms card
+        canvas.card(rect(242, 400, 670, 138));
+        canvas.icon(Icon::Alarm, rect(258, 414, 18, 22), t.accent_ink);
+        canvas.label("Daily alarms", rect(284, 414, 300, 22), t.text);
+        let active_count = settings
+            .timers
+            .alarms
+            .into_iter()
+            .flatten()
+            .filter(|alarm| alarm.enabled)
+            .count();
+        let total_count = settings.timers.alarms.into_iter().flatten().count();
+        let summary = if active_count > 0 {
+            format!("{active_count} active · {total_count}/12 slots")
+        } else if total_count > 0 {
+            format!("{total_count} paused · {total_count}/12 slots")
+        } else {
+            "No alarms configured".to_string()
+        };
+        canvas.text(
+            &summary,
+            rect(640, 416, 256, 20),
+            t.text_secondary,
+            canvas.fonts.small,
+            DT_RIGHT,
+        );
+        canvas.small(
+            "Alarms repeat daily using local time while Desktop Clock is running and Windows is awake.",
+            rect(258, 498, 638, 22),
+            t.text_secondary,
         );
     }
 
@@ -352,9 +686,27 @@ impl Options {
         let dc = button.hDC;
         let bounds = button.rcItem;
         let dpi = self.density.get();
+        let t = self.theme.get();
         let fonts = self.fonts.borrow();
         let s = |value| scale(value, dpi);
         let draft = self.draft.get();
+        let pressed = state & ODS_SELECTED != 0;
+        let focused = state & ODS_FOCUS != 0;
+        let disabled = state & ODS_DISABLED != 0;
+        let hovered = !disabled && is_hovered(button.hwndItem);
+
+        let nav = (NAV..=103).contains(&id);
+        let parent_bg = if nav { t.sidebar_bg } else { t.surface };
+        fill(dc, bounds, parent_bg);
+
+        let border = if focused {
+            t.accent
+        } else if hovered {
+            t.border_strong
+        } else {
+            t.border
+        };
+
         let dynamic = match id {
             WATCH_FONT => Some(draft.timers.stopwatch.font.name()),
             COUNT_FONT => Some(draft.timers.countdown.font.name()),
@@ -364,26 +716,19 @@ impl Options {
             _ => None,
         };
         let label = dynamic.as_deref().unwrap_or(match id {
-            NAV..=103 => ["General", "Appearance", "Position", "Timers"][id - NAV],
+            NAV..=103 => ["General", "Appearance", "Position", "Timers & Alarms"][id - NAV],
+            PRESET_0..=PRESET_3 => PRESETS[id - PRESET_0].name,
+            PREVIEW_DARK => "Dark",
+            PREVIEW_LIGHT => "Light",
+            PREVIEW_GRID => "Grid",
             INK => "Digits",
             BACKGROUND => "Background",
+            ANGLE_0 => "0°",
             ANGLE_45 => "45°",
+            ANGLE_90 => "90°",
+            RESET_DEFAULTS => "Reset defaults",
             CANCEL => "Cancel",
             APPLY => "Save",
-            WATCH_SHOW => {
-                if draft.timers.stopwatch.visible {
-                    "Panel visible"
-                } else {
-                    "Panel hidden"
-                }
-            }
-            COUNT_SHOW => {
-                if draft.timers.countdown.visible {
-                    "Panel visible"
-                } else {
-                    "Panel hidden"
-                }
-            }
             WATCH_COLOR | COUNT_COLOR => "Digits",
             WATCH_BACKGROUND | COUNT_BACKGROUND => "Background",
             ALARM_ADD => "Add",
@@ -398,54 +743,63 @@ impl Options {
             ALARM_REMOVE => "Remove",
             _ => "",
         });
-        let pressed = state & ODS_SELECTED != 0;
-        let focused = state & ODS_FOCUS != 0;
-        let nav = (NAV..=103).contains(&id);
-        fill(dc, bounds, if nav { SIDEBAR } else { PAPER });
-        let border = if focused { ACCENT_BUTTON } else { FIELD_BORDER };
-        let mut ink = if state & ODS_DISABLED != 0 {
-            MUTED
-        } else {
-            TEXT
-        };
+
+        let mut ink = if disabled { t.text_disabled } else { t.text };
         let mut content = bounds;
         let mut align = DT_CENTER;
+        let mut use_small_font = false;
+
         match id {
             NAV..=103 => {
                 let active = self.page.get() == id - NAV;
                 let background = if active {
-                    ACCENT_PAPER
+                    t.accent_soft
                 } else if pressed {
-                    SUBTLE
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
                 } else {
-                    SIDEBAR
+                    t.sidebar_bg
                 };
                 rounded(
                     dc,
                     bounds,
                     s(9),
                     background,
-                    if focused { ACCENT_BUTTON } else { background },
+                    if focused { t.accent } else { background },
                 );
                 if active {
-                    ink = ACCENT_INK;
+                    ink = t.accent_ink;
                     rounded(
                         dc,
-                        rect(bounds.left + s(2), bounds.top + s(10), s(3), s(23)),
+                        rect(bounds.left + s(3), bounds.top + s(10), s(3), s(22)),
                         s(3),
-                        ACCENT,
-                        ACCENT,
+                        t.accent,
+                        t.accent,
                     );
+                } else {
+                    ink = if hovered { t.text } else { t.text_secondary };
                 }
-                let symbol = [Icon::Settings, Icon::Palette, Icon::Display, Icon::Clock][id - NAV];
+                let symbol = [
+                    Icon::Settings,
+                    Icon::Palette,
+                    Icon::Display,
+                    Icon::Stopwatch,
+                ][id - NAV];
                 glyph(
                     dc,
                     fonts.icon,
                     symbol,
-                    inset(left_cell(bounds, s(11), s(24)), s(1)),
-                    if active { ACCENT_INK } else { MUTED },
+                    inset(left_cell(bounds, s(12), s(22)), s(1)),
+                    if active {
+                        t.accent_ink
+                    } else if hovered {
+                        t.text
+                    } else {
+                        t.text_secondary
+                    },
                 );
-                content.left += s(43);
+                content.left += s(42);
                 align = DT_LEFT;
             }
             STARTUP | SECONDS => {
@@ -455,9 +809,9 @@ impl Options {
                         Icon::Power,
                         "Start with Windows",
                         if self.startup.get().is_some() {
-                            "Start the clock when you sign in to Windows."
+                            "Launch Desktop Clock automatically when you sign in to Windows."
                         } else {
-                            "Windows startup settings are unavailable."
+                            "Windows startup registry settings are unavailable."
                         },
                     )
                 } else {
@@ -465,69 +819,201 @@ impl Options {
                         draft.seconds,
                         Icon::Clock,
                         "Show seconds",
-                        "When off, the clock updates once a minute.",
+                        "Updates once per second when on, or once per minute when off.",
                     )
                 };
-                let background = if pressed { SUBTLE } else { PAPER };
+                let background = if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface
+                };
                 rounded(
                     dc,
                     bounds,
-                    s(12),
+                    s(10),
                     background,
-                    if focused { ACCENT_BUTTON } else { background },
+                    if focused { t.accent } else { background },
                 );
                 let middle = (bounds.top + bounds.bottom) / 2;
-                let tile = rect(bounds.left + s(11), middle - s(17), s(34), s(34));
-                rounded(dc, tile, s(11), ACCENT_PAPER, ACCENT_PAPER);
-                glyph(dc, fonts.icon, symbol, tile, ACCENT_INK);
-                let x = bounds.right - s(57);
+                let tile = rect(bounds.left + s(10), middle - s(18), s(36), s(36));
+                rounded(dc, tile, s(10), t.accent_soft, t.accent_soft);
+                glyph(dc, fonts.icon, symbol, tile, t.accent_ink);
+                let x = bounds.right - s(56);
                 let y = middle - s(12);
-                let track = if enabled { ACCENT_BUTTON } else { 0xd7d2cb };
-                rounded(dc, rect(x, y, s(44), s(24)), s(24), track, track);
-                let thumb = if enabled { x + s(23) } else { x + s(3) };
-                rounded(dc, rect(thumb, y + s(3), s(18), s(18)), s(18), PAPER, PAPER);
-                let ink = if state & ODS_DISABLED != 0 {
-                    MUTED
-                } else {
-                    TEXT
-                };
+                draw_toggle_switch(dc, x, y, dpi, t, enabled);
+                let title_ink = if disabled { t.text_disabled } else { t.text };
                 text(
                     dc,
                     fonts.label,
                     title,
-                    rect(bounds.left + s(58), middle - s(22), s(390), s(25)),
-                    ink,
+                    rect(bounds.left + s(58), middle - s(20), s(420), s(22)),
+                    title_ink,
                     DT_LEFT,
                 );
                 text(
                     dc,
                     fonts.small,
                     description,
-                    rect(bounds.left + s(58), middle + s(2), s(390), s(20)),
-                    MUTED,
+                    rect(bounds.left + s(58), middle + s(2), s(440), s(18)),
+                    t.text_secondary,
+                    DT_LEFT,
+                );
+                text(
+                    dc,
+                    fonts.small_bold,
+                    if enabled { "On" } else { "Off" },
+                    rect(x - s(52), middle - s(10), s(42), s(20)),
+                    if enabled {
+                        t.accent_ink
+                    } else {
+                        t.text_secondary
+                    },
+                    DT_RIGHT,
+                );
+                return;
+            }
+            WATCH_SHOW | COUNT_SHOW => {
+                let enabled = if id == WATCH_SHOW {
+                    draft.timers.stopwatch.visible
+                } else {
+                    draft.timers.countdown.visible
+                };
+                let bg = if hovered { t.surface_hover } else { t.surface };
+                rounded(dc, bounds, s(8), bg, if focused { t.accent } else { bg });
+                let middle = (bounds.top + bounds.bottom) / 2;
+                text(
+                    dc,
+                    fonts.small_bold,
+                    if enabled { "On" } else { "Off" },
+                    rect(bounds.left + s(2), middle - s(10), s(26), s(20)),
+                    if enabled {
+                        t.accent_ink
+                    } else {
+                        t.text_secondary
+                    },
+                    DT_RIGHT,
+                );
+                draw_compact_toggle(dc, bounds.right - s(40), middle - s(10), dpi, t, enabled);
+                return;
+            }
+            PRESET_0..=PRESET_3 => {
+                let preset = PRESETS[id - PRESET_0];
+                let active = draft.appearance.ink == preset.ink
+                    && draft.transparency == preset.transparency
+                    && draft.appearance.sizes == preset.sizes
+                    && (preset.transparency == 100
+                        || draft.appearance.background == preset.background);
+                let bg = if active {
+                    t.accent_soft
+                } else if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                let stroke = if active || focused {
+                    t.accent
+                } else if hovered {
+                    t.border_strong
+                } else {
+                    t.border
+                };
+                rounded(dc, bounds, s(9), bg, stroke);
+                let cy = (bounds.top + bounds.bottom) / 2;
+                let swatch_fill = if preset.transparency == 100 {
+                    0x0d1016
+                } else {
+                    preset.background
+                };
+                circle_bordered(
+                    dc,
+                    bounds.left + s(16),
+                    cy,
+                    s(8),
+                    swatch_fill,
+                    t.border_strong,
+                );
+                circle(dc, bounds.left + s(16), cy, s(4), preset.ink);
+                content.left += s(30);
+                content.right -= s(6);
+                align = DT_LEFT;
+                ink = if active { t.accent_ink } else { t.text };
+                use_small_font = true;
+            }
+            PREVIEW_DARK | PREVIEW_LIGHT | PREVIEW_GRID => {
+                let mode = match id {
+                    PREVIEW_LIGHT => PreviewBackdrop::Light,
+                    PREVIEW_GRID => PreviewBackdrop::Grid,
+                    _ => PreviewBackdrop::Dark,
+                };
+                let active = self.preview_backdrop.get() == mode;
+                let bg = if active {
+                    t.accent_soft
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                let stroke = if active || focused {
+                    t.accent
+                } else {
+                    t.border
+                };
+                rounded(dc, bounds, s(7), bg, stroke);
+                ink = if active {
+                    t.accent_ink
+                } else {
+                    t.text_secondary
+                };
+                use_small_font = true;
+            }
+            INK | BACKGROUND => {
+                let bg = if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                rounded(dc, bounds, s(9), bg, border);
+                let color = if id == INK {
+                    draft.appearance.ink
+                } else {
+                    draft.appearance.background
+                };
+                let cy = (bounds.top + bounds.bottom) / 2;
+                circle_bordered(dc, bounds.left + s(20), cy, s(10), color, t.border_strong);
+                text(
+                    dc,
+                    fonts.small_bold,
+                    label,
+                    rect(bounds.left + s(38), bounds.top + s(6), s(94), s(16)),
+                    t.text,
                     DT_LEFT,
                 );
                 text(
                     dc,
                     fonts.small,
-                    if enabled { "On" } else { "Off" },
-                    rect(x - s(66), middle - s(12), s(55), s(24)),
-                    MUTED,
-                    DT_RIGHT,
+                    &format!("#{color:06X}"),
+                    rect(bounds.left + s(38), bounds.top + s(22), s(94), s(16)),
+                    t.text_secondary,
+                    DT_LEFT,
                 );
                 return;
             }
-            INK | BACKGROUND | WATCH_COLOR | COUNT_COLOR | WATCH_BACKGROUND | COUNT_BACKGROUND => {
-                rounded(
-                    dc,
-                    bounds,
-                    s(10),
-                    if pressed { SUBTLE } else { PAPER },
-                    border,
-                );
+            WATCH_COLOR | COUNT_COLOR | WATCH_BACKGROUND | COUNT_BACKGROUND => {
+                let bg = if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                rounded(dc, bounds, s(9), bg, border);
                 let color = match id {
-                    INK => draft.appearance.ink,
-                    BACKGROUND => draft.appearance.background,
                     WATCH_COLOR => draft.timers.stopwatch.color,
                     COUNT_COLOR => draft.timers.countdown.color,
                     WATCH_BACKGROUND => draft
@@ -541,88 +1027,240 @@ impl Options {
                         .background
                         .unwrap_or(draft.appearance.background),
                 };
-                rounded(
-                    dc,
-                    rect(
-                        bounds.left + s(11),
-                        (bounds.top + bounds.bottom - s(18)) / 2,
-                        s(18),
-                        s(18),
-                    ),
-                    s(18),
-                    color,
-                    BORDER,
-                );
-                content.left += s(38);
+                let cy = (bounds.top + bounds.bottom) / 2;
+                circle_bordered(dc, bounds.left + s(18), cy, s(8), color, t.border_strong);
+                content.left += s(34);
                 align = DT_LEFT;
+                use_small_font = true;
             }
             WATCH_FONT | COUNT_FONT | COUNT_DURATION => {
-                rounded(
-                    dc,
-                    bounds,
-                    s(10),
-                    if pressed { SUBTLE } else { PAPER },
-                    border,
-                );
+                let bg = if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                rounded(dc, bounds, s(9), bg, border);
                 glyph(
                     dc,
-                    fonts.icon,
-                    Icon::Down,
-                    left_cell(bounds, bounds.right - s(25), s(20)),
-                    MUTED,
+                    fonts.icon_small,
+                    if id == COUNT_DURATION {
+                        Icon::Timer
+                    } else {
+                        Icon::Down
+                    },
+                    left_cell(bounds, bounds.right - s(24), s(18)),
+                    t.text_secondary,
                 );
                 content.left += s(10);
                 content.right -= s(26);
                 align = DT_LEFT;
+                use_small_font = true;
             }
             APPLY => {
-                let accent = if pressed { ACCENT_INK } else { ACCENT_BUTTON };
+                let fill_col = if pressed {
+                    t.accent_pressed
+                } else if hovered {
+                    t.accent_hover
+                } else {
+                    t.accent
+                };
                 rounded(
                     dc,
                     bounds,
-                    s(10),
-                    accent,
-                    if focused { TEXT } else { accent },
+                    s(9),
+                    fill_col,
+                    if focused { t.text } else { fill_col },
                 );
-                ink = PAPER;
+                ink = t.accent_text;
                 glyph(
                     dc,
-                    fonts.icon,
+                    fonts.icon_small,
                     Icon::Check,
-                    left_cell(bounds, s(17), s(19)),
-                    PAPER,
+                    left_cell(bounds, s(18), s(18)),
+                    t.accent_text,
                 );
-                content.left += s(19);
+                content.left += s(16);
             }
-            ANGLE_45 => {
+            RESET_DEFAULTS => {
+                let bg = if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface
+                };
                 rounded(
                     dc,
                     bounds,
-                    s(10),
-                    if pressed { SUBTLE } else { PAPER },
-                    border,
+                    s(9),
+                    bg,
+                    if focused {
+                        t.accent
+                    } else if hovered {
+                        t.border_strong
+                    } else {
+                        t.border
+                    },
                 );
                 glyph(
                     dc,
-                    fonts.icon,
-                    Icon::Rotate,
-                    left_cell(bounds, s(9), s(18)),
-                    ACCENT_INK,
+                    fonts.icon_small,
+                    Icon::Refresh,
+                    left_cell(bounds, s(10), s(18)),
+                    t.text_secondary,
                 );
-                content.left += s(22);
+                content.left += s(20);
+                ink = t.text_secondary;
+                use_small_font = true;
+            }
+            ALARM_ADD => {
+                let bg = if disabled {
+                    t.surface_subtle
+                } else if pressed {
+                    t.accent_pressed
+                } else if hovered {
+                    t.accent_hover
+                } else {
+                    t.accent_soft
+                };
+                let stroke = if disabled {
+                    t.border
+                } else if focused || hovered {
+                    t.accent
+                } else {
+                    t.accent_soft
+                };
+                rounded(dc, bounds, s(9), bg, stroke);
+                let fg = if disabled {
+                    t.text_disabled
+                } else if hovered || pressed {
+                    t.accent_text
+                } else {
+                    t.accent_ink
+                };
+                glyph(
+                    dc,
+                    fonts.icon_small,
+                    Icon::Add,
+                    left_cell(bounds, s(12), s(16)),
+                    fg,
+                );
+                content.left += s(14);
+                ink = fg;
+                use_small_font = true;
+            }
+            ALARM_REMOVE => {
+                let bg = if disabled {
+                    t.surface_subtle
+                } else if pressed || hovered {
+                    t.danger_soft
+                } else {
+                    t.surface_subtle
+                };
+                let stroke = if disabled {
+                    t.border
+                } else if hovered || pressed {
+                    t.danger
+                } else if focused {
+                    t.accent
+                } else {
+                    t.border
+                };
+                rounded(dc, bounds, s(9), bg, stroke);
+                ink = if disabled {
+                    t.text_disabled
+                } else if hovered || pressed {
+                    t.danger
+                } else {
+                    t.text
+                };
+                use_small_font = true;
+            }
+            ANGLE_0 | ANGLE_45 | ANGLE_90 => {
+                let target = match id {
+                    ANGLE_0 => 0,
+                    ANGLE_45 => 45,
+                    _ => 90,
+                };
+                let active = draft.placement.angle == target;
+                let bg = if active {
+                    t.accent_soft
+                } else if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                rounded(
+                    dc,
+                    bounds,
+                    s(8),
+                    bg,
+                    if active || focused { t.accent } else { border },
+                );
+                ink = if active { t.accent_ink } else { t.text };
+                use_small_font = true;
             }
             _ => {
-                rounded(
-                    dc,
-                    bounds,
-                    s(10),
-                    if pressed { SUBTLE } else { PAPER },
-                    border,
-                );
+                let bg = if disabled {
+                    t.surface_subtle
+                } else if pressed {
+                    t.surface_pressed
+                } else if hovered {
+                    t.surface_hover
+                } else {
+                    t.surface_subtle
+                };
+                rounded(dc, bounds, s(9), bg, border);
+                use_small_font = matches!(id, ALARM_EDIT | ALARM_TOGGLE);
             }
         }
-        text(dc, fonts.label, label, content, ink, align);
+        text(
+            dc,
+            if use_small_font {
+                fonts.small_bold
+            } else {
+                fonts.label
+            },
+            label,
+            content,
+            ink,
+            align,
+        );
     }
+}
+
+fn draw_toggle_switch(dc: HDC, x: i32, y: i32, dpi: u32, t: Theme, enabled: bool) {
+    let s = |v| scale(v, dpi);
+    let track = if enabled { t.accent } else { t.track_off };
+    rounded(dc, rect(x, y, s(44), s(24)), s(24), track, track);
+    let thumb_x = if enabled { x + s(23) } else { x + s(3) };
+    let thumb_color = if enabled { t.accent_text } else { t.thumb };
+    rounded(
+        dc,
+        rect(thumb_x, y + s(3), s(18), s(18)),
+        s(18),
+        thumb_color,
+        thumb_color,
+    );
+}
+
+fn draw_compact_toggle(dc: HDC, x: i32, y: i32, dpi: u32, t: Theme, enabled: bool) {
+    let s = |v| scale(v, dpi);
+    let track = if enabled { t.accent } else { t.track_off };
+    rounded(dc, rect(x, y, s(36), s(20)), s(20), track, track);
+    let thumb_x = if enabled { x + s(19) } else { x + s(3) };
+    let thumb_color = if enabled { t.accent_text } else { t.thumb };
+    rounded(
+        dc,
+        rect(thumb_x, y + s(3), s(14), s(14)),
+        s(14),
+        thumb_color,
+        thumb_color,
+    );
 }
 
 fn left_cell(bounds: RECT, padding: i32, width: i32) -> RECT {
@@ -659,33 +1297,127 @@ struct Canvas<'a> {
     dc: HDC,
     dpi: u32,
     fonts: &'a Fonts,
+    theme: Theme,
 }
 
 impl Canvas<'_> {
-    fn checker(&self, viewport: RECT) {
-        self.fill(viewport, 0xf7f5f1);
-        let tile = 19;
-        for (row, y) in (viewport.top..viewport.bottom)
-            .step_by(tile as usize)
-            .enumerate()
-        {
-            for (column, x) in (viewport.left..viewport.right)
-                .step_by(tile as usize)
-                .enumerate()
-            {
-                if (row + column) % 2 == 0 {
-                    self.fill(
-                        rect(
-                            x,
-                            y,
-                            tile.min(viewport.right - x),
-                            tile.min(viewport.bottom - y),
-                        ),
-                        0xeeece7,
-                    );
+    fn preview_backdrop(&self, viewport: RECT, mode: PreviewBackdrop) {
+        let s = |v| scale(v, self.dpi);
+        let bounds = scaled(viewport, self.dpi);
+        match mode {
+            PreviewBackdrop::Dark => {
+                rounded(self.dc, bounds, s(12), 0x0d1117, self.theme.border);
+                // Subtle architectural dot grid to convey live desktop depth
+                let step = s(22).max(12);
+                let dot_r = s(1).max(1);
+                let dot_col = 0x1e2633;
+                let mut y = bounds.top + step;
+                while y < bounds.bottom - s(8) {
+                    let mut x = bounds.left + step;
+                    while x < bounds.right - s(8) {
+                        fill(self.dc, rect(x, y, dot_r, dot_r), dot_col);
+                        x += step;
+                    }
+                    y += step;
+                }
+            }
+            PreviewBackdrop::Light => {
+                rounded(self.dc, bounds, s(12), 0xe6ecf4, self.theme.border);
+                let step = s(22).max(12);
+                let dot_r = s(1).max(1);
+                let dot_col = 0xcfd9e6;
+                let mut y = bounds.top + step;
+                while y < bounds.bottom - s(8) {
+                    let mut x = bounds.left + step;
+                    while x < bounds.right - s(8) {
+                        fill(self.dc, rect(x, y, dot_r, dot_r), dot_col);
+                        x += step;
+                    }
+                    y += step;
+                }
+            }
+            PreviewBackdrop::Grid => {
+                let (c1, c2) = if self.theme.dark {
+                    (0x161b23, 0x1f2632)
+                } else {
+                    (0xf5f6f8, 0xe4e8ee)
+                };
+                self.fill(viewport, c1);
+                let tile = 16;
+                for (row, y) in (viewport.top..viewport.bottom)
+                    .step_by(tile as usize)
+                    .enumerate()
+                {
+                    for (column, x) in (viewport.left..viewport.right)
+                        .step_by(tile as usize)
+                        .enumerate()
+                    {
+                        if (row + column) % 2 == 0 {
+                            self.fill(
+                                rect(
+                                    x,
+                                    y,
+                                    tile.min(viewport.right - x),
+                                    tile.min(viewport.bottom - y),
+                                ),
+                                c2,
+                            );
+                        }
+                    }
+                }
+                let frame = scaled(viewport, self.dpi);
+                unsafe {
+                    let brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+                    let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+                    SetDCPenColor(self.dc, colorref(self.theme.border));
+                    Rectangle(self.dc, frame.left, frame.top, frame.right, frame.bottom);
+                    SelectObject(self.dc, brush);
+                    SelectObject(self.dc, pen);
                 }
             }
         }
+    }
+
+    fn slider(&self, bounds: RECT, percent: u8) {
+        let t = self.theme;
+        let b = scaled(bounds, self.dpi);
+        let s = |v| scale(v, self.dpi);
+        let pad = s(8);
+        let left = b.left + pad;
+        let right = (b.right - pad).max(left + 1);
+        let mid = (b.top + b.bottom) / 2;
+        let track_h = s(6).max(4);
+        let top = mid - track_h / 2;
+        rounded(
+            self.dc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom: top + track_h,
+            },
+            track_h,
+            t.track_off,
+            t.track_off,
+        );
+        let knob_x = left + (right - left) * i32::from(percent.min(100)) / 100;
+        if knob_x > left {
+            rounded(
+                self.dc,
+                RECT {
+                    left,
+                    top,
+                    right: knob_x,
+                    bottom: top + track_h,
+                },
+                track_h,
+                t.accent,
+                t.accent,
+            );
+        }
+        let r = s(8).max(6);
+        circle_bordered(self.dc, knob_x, mid, r, t.thumb, t.accent);
+        circle(self.dc, knob_x, mid, (r / 2).max(2), t.accent);
     }
 
     fn fill(&self, bounds: RECT, color: u32) {
@@ -693,7 +1425,7 @@ impl Canvas<'_> {
     }
 
     fn card(&self, bounds: RECT) {
-        self.round(bounds, 13, PAPER, BORDER);
+        self.round(bounds, 12, self.theme.surface, self.theme.border);
     }
 
     fn round(&self, bounds: RECT, radius: i32, color: u32, border: u32) {
@@ -716,12 +1448,13 @@ impl Canvas<'_> {
         );
     }
 
-    fn color_key(&self, x: i32, label: &str, color: u32) {
-        self.round(rect(x, 479, 12, 12), 12, color, FIELD_BORDER);
-        self.small(
-            &format!("{label}  #{color:06X}"),
-            rect(x + 18, 475, 130, 22),
-            MUTED,
+    fn icon_small(&self, symbol: Icon, bounds: RECT, color: u32) {
+        glyph(
+            self.dc,
+            self.fonts.icon_small,
+            symbol,
+            scaled(bounds, self.dpi),
+            color,
         );
     }
 
@@ -735,6 +1468,10 @@ impl Canvas<'_> {
 
     fn small(&self, label: &str, bounds: RECT, color: u32) {
         self.text(label, bounds, color, self.fonts.small, DT_LEFT);
+    }
+
+    fn small_bold(&self, label: &str, bounds: RECT, color: u32) {
+        self.text(label, bounds, color, self.fonts.small_bold, DT_LEFT);
     }
 
     fn text(&self, label: &str, bounds: RECT, color: u32, font: HFONT, align: u32) {
@@ -767,10 +1504,6 @@ fn intersects(first: RECT, second: RECT) -> bool {
         && second.top < first.bottom
 }
 
-pub fn colorref(rgb: u32) -> u32 {
-    (rgb & 0xff0000) >> 16 | rgb & 0x00ff00 | (rgb & 0x0000ff) << 16
-}
-
 fn fill(dc: HDC, bounds: RECT, rgb: u32) {
     unsafe {
         let brush = GetStockObject(DC_BRUSH);
@@ -794,6 +1527,22 @@ fn rounded(dc: HDC, bounds: RECT, radius: i32, rgb: u32, border: u32) {
             radius,
             radius,
         );
+        SelectObject(dc, brush);
+        SelectObject(dc, pen);
+    }
+}
+
+fn circle(dc: HDC, cx: i32, cy: i32, r: i32, rgb: u32) {
+    circle_bordered(dc, cx, cy, r, rgb, rgb);
+}
+
+fn circle_bordered(dc: HDC, cx: i32, cy: i32, r: i32, rgb: u32, border: u32) {
+    unsafe {
+        let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let pen = SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, colorref(rgb));
+        SetDCPenColor(dc, colorref(border));
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
         SelectObject(dc, brush);
         SelectObject(dc, pen);
     }
